@@ -4,6 +4,7 @@ use crate::log::Log;
 use crate::model::{now_secs, BackupRecord, Client, Device, Proto, Store, UpdateCache, UpdateCheck};
 use crate::routeros::{DeviceInfo, Freq, RouterOs, UpdateInfo, WifiChange, WifiIface};
 use crate::secrets;
+use crate::selfupdate::{self, Release};
 use eframe::egui::{self, Align2, Color32, RichText, TextEdit};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -63,6 +64,19 @@ enum Msg {
     Updates(Device, Result<UpdateInfo, String>),
     Upgraded(Device, Result<String, String>),
     BackedUp(Device, Result<BackupDone, String>),
+    AppRelease(Result<Release, String>),
+    AppInstalled(Result<(), String>),
+}
+
+/// State of the app's own update check (the circle in the status bar).
+enum AppUpdate {
+    Idle,
+    Checking,
+    UpToDate(Release),
+    Available(Release),
+    Installing(Release),
+    Installed(Release),
+    Failed(String),
 }
 
 struct DeviceEditor {
@@ -191,6 +205,7 @@ enum Action {
     OpenLog,
     Winbox(Device),
     SetWinboxPath,
+    OpenSettings,
     DismissError,
 }
 
@@ -229,10 +244,12 @@ pub struct OverseerApp {
     last_logged: Option<String>,
     /// Open "Winbox path" dialog with the text being edited.
     winbox_dialog: Option<String>,
+    settings_open: bool,
+    app_update: AppUpdate,
 }
 
 impl OverseerApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = channel();
         let (store, error, save_blocked) = match Store::load() {
             Ok(s) => (s, None, false),
@@ -243,7 +260,7 @@ impl OverseerApp {
             ),
         };
         let selected_client = store.clients.first().map(|c| c.id.clone());
-        Self {
+        let mut app = Self {
             store,
             save_blocked,
             error,
@@ -273,7 +290,35 @@ impl OverseerApp {
             log_filter: String::new(),
             last_logged: None,
             winbox_dialog: None,
+            settings_open: false,
+            app_update: AppUpdate::Idle,
+        };
+        selfupdate::cleanup();
+        if app.store.auto_update_check {
+            app.check_app_update(&cc.egui_ctx);
         }
+        app
+    }
+
+    fn check_app_update(&mut self, ctx: &egui::Context) {
+        if matches!(self.app_update, AppUpdate::Checking | AppUpdate::Installing(_)) {
+            return;
+        }
+        self.app_update = AppUpdate::Checking;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::AppRelease(selfupdate::check()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_app_update(&mut self, ctx: &egui::Context, r: Release) {
+        self.app_update = AppUpdate::Installing(r.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::AppInstalled(selfupdate::install(&r)));
+            ctx.request_repaint();
+        });
     }
 
     fn save(&mut self) {
@@ -399,6 +444,36 @@ impl OverseerApp {
                     Err(e) => self.error = Some(format!("{}: {e}", d.name)),
                 }
                 self.upgrades.remove(&d.id);
+            }
+            Msg::AppRelease(r) => {
+                self.app_update = match r {
+                    Ok(rel) if rel.is_newer() => {
+                        self.log.add(&format!("App update available: {} → {}", selfupdate::VERSION, rel.version));
+                        AppUpdate::Available(rel)
+                    }
+                    Ok(rel) => AppUpdate::UpToDate(rel),
+                    Err(e) => {
+                        self.log.add(&format!("App update check: {e}"));
+                        AppUpdate::Failed(e)
+                    }
+                };
+            }
+            Msg::AppInstalled(r) => {
+                let prev = std::mem::replace(&mut self.app_update, AppUpdate::Idle);
+                if let AppUpdate::Installing(rel) = prev {
+                    match r {
+                        Ok(()) => {
+                            self.log.add(&format!("App updated to {}; restart to use it", rel.version));
+                            self.notice =
+                                Some(format!("MT Overseer {} installed. Restart to use it (Settings).", rel.version));
+                            self.app_update = AppUpdate::Installed(rel);
+                        }
+                        Err(e) => {
+                            self.error = Some(format!("App update failed: {e}"));
+                            self.app_update = AppUpdate::Available(rel);
+                        }
+                    }
+                }
             }
             Msg::WifiApplied(d, r) => {
                 match &r {
@@ -550,6 +625,7 @@ impl OverseerApp {
             Action::OpenUpdates => self.updates_open = true,
             Action::OpenLog => self.log_open = true,
             Action::Winbox(d) => self.open_winbox(&d),
+            Action::OpenSettings => self.settings_open = true,
             Action::SetWinboxPath => {
                 let p = if self.store.winbox_path.is_empty() {
                     find_winbox().map(|p| p.display().to_string()).unwrap_or_default()
@@ -681,6 +757,9 @@ impl OverseerApp {
             ui.heading("Clients");
             if ui.button("⬆ Updates").on_hover_text("RouterOS and firmware versions of all devices").clicked() {
                 actions.push(Action::OpenUpdates);
+            }
+            if ui.button("⚙").on_hover_text("Settings, app updates and About").clicked() {
+                actions.push(Action::OpenSettings);
             }
         });
         ui.add_space(4.0);
@@ -1343,14 +1422,19 @@ fn update_error_label(ui: &mut egui::Ui, e: &str) {
     }
 }
 
+/// Light blue-gray behind all tables (Overview, WiFi, Updates, Log).
+fn table_tint(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(30, 38, 50)
+    } else {
+        Color32::from_rgb(222, 232, 245)
+    }
+}
+
 /// A scrollable table area on a tinted background; the rows themselves sit on the
 /// panel color so their light/dark stripes stay easy to tell apart.
 fn tinted_table(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
-    let tint = if ui.visuals().dark_mode {
-        egui::Color32::from_rgb(30, 38, 50)
-    } else {
-        egui::Color32::from_rgb(222, 232, 245)
-    };
+    let tint = table_tint(ui);
     let rows_bg = ui.visuals().panel_fill;
     egui::Frame::new().fill(tint).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
         egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
@@ -1382,6 +1466,9 @@ impl eframe::App for OverseerApp {
 
         egui::Panel::bottom("status_bar").show(root, |ui| {
             ui.horizontal(|ui| {
+                if self.app_update_badge(ui).clicked() {
+                    actions.push(Action::OpenSettings);
+                }
                 if ui.small_button("Log").on_hover_text("Show the last 1000 log lines").clicked() {
                     actions.push(Action::OpenLog);
                 }
@@ -1426,6 +1513,152 @@ impl eframe::App for OverseerApp {
         self.log_window(ctx);
         self.confirm_window(ctx);
         self.winbox_path_window(ctx);
+        self.settings_window(ctx);
+    }
+}
+
+impl OverseerApp {
+    /// The status-bar circle for the app's own version: click it to open Settings.
+    fn app_update_badge(&self, ui: &mut egui::Ui) -> egui::Response {
+        let v = selfupdate::VERSION;
+        let (color, tip) = match &self.app_update {
+            AppUpdate::Idle => (Color32::GRAY, format!("v{v}: not checked for updates")),
+            AppUpdate::Checking => (Color32::GRAY, format!("v{v}: checking GitHub…")),
+            AppUpdate::UpToDate(_) => (GREEN, format!("v{v}: up to date")),
+            AppUpdate::Available(r) => (Color32::from_rgb(230, 150, 30), format!("v{v}: version {} is available", r.version)),
+            AppUpdate::Installing(r) => (Color32::from_rgb(230, 150, 30), format!("Installing {}…", r.version)),
+            AppUpdate::Installed(r) => (Color32::from_rgb(70, 130, 220), format!("{} installed: restart to use it", r.version)),
+            AppUpdate::Failed(e) => (Color32::GRAY, format!("v{v}: update check failed: {e}")),
+        };
+        let busy = matches!(self.app_update, AppUpdate::Checking | AppUpdate::Installing(_));
+        let resp = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if busy {
+                    ui.add(egui::Spinner::new().size(12.0));
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 5.0, color);
+                }
+                ui.weak(format!("v{v}"));
+            })
+            .response
+            .interact(egui::Sense::click());
+        resp.on_hover_text(format!("{tip}\nClick for Settings"))
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let (mut check, mut install, mut restart, mut save) = (false, None, false, false);
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.heading("About");
+                egui::Grid::new("about").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                    ui.strong("Application");
+                    ui.label(format!("MT Overseer {}", selfupdate::VERSION));
+                    ui.end_row();
+                    ui.strong("Author");
+                    ui.label(selfupdate::AUTHOR);
+                    ui.end_row();
+                    ui.strong("Source code");
+                    ui.hyperlink_to(
+                        format!("github.com/{}", selfupdate::REPO),
+                        format!("https://github.com/{}", selfupdate::REPO),
+                    );
+                    ui.end_row();
+                    ui.strong("License");
+                    ui.label(selfupdate::LICENSE);
+                    ui.end_row();
+                    ui.strong("Built with");
+                    ui.label("Rust, egui/eframe");
+                    ui.end_row();
+                });
+
+                ui.separator();
+                ui.heading("App updates");
+                match &self.app_update {
+                    AppUpdate::Idle => {
+                        ui.weak("Not checked yet.");
+                    }
+                    AppUpdate::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking GitHub…");
+                        });
+                    }
+                    AppUpdate::UpToDate(r) => {
+                        ui.colored_label(GREEN, format!("● Up to date (latest release {})", r.version));
+                    }
+                    AppUpdate::Available(r) => {
+                        ui.colored_label(Color32::from_rgb(230, 150, 30), format!("● Version {} is available", r.version));
+                        if !r.notes.is_empty() {
+                            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| ui.label(&r.notes));
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(r.can_install(), egui::Button::new("Download and install")).clicked() {
+                                install = Some(r.clone());
+                            }
+                            ui.hyperlink_to("Release page", &r.url);
+                        });
+                    }
+                    AppUpdate::Installing(r) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Downloading {}…", r.version));
+                        });
+                    }
+                    AppUpdate::Installed(r) => {
+                        ui.colored_label(Color32::from_rgb(70, 130, 220), format!("● {} installed.", r.version));
+                        restart = ui.button("Restart now").clicked();
+                    }
+                    AppUpdate::Failed(e) => {
+                        ui.colored_label(ui.visuals().error_fg_color, format!("● {e}"));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    check = ui.button("Check now").clicked();
+                    save = ui.checkbox(&mut self.store.auto_update_check, "Check at start-up").changed();
+                });
+
+                ui.separator();
+                ui.heading("Winbox");
+                ui.horizontal(|ui| {
+                    let p = if self.store.winbox_path.is_empty() { "(found automatically)" } else { &self.store.winbox_path };
+                    ui.label(p);
+                    if ui.small_button("Change…").clicked() {
+                        self.winbox_dialog = Some(self.store.winbox_path.clone());
+                    }
+                });
+
+                ui.separator();
+                ui.heading("Data");
+                ui.label(format!("Clients and devices: {}", Store::path().display()));
+                ui.label("Passwords: Windows Credential Manager (this Windows user only)");
+                ui.label(format!("Backups: {}", backups_dir().display()));
+            });
+        self.settings_open = open;
+        if save {
+            self.save();
+        }
+        if check {
+            self.check_app_update(ctx);
+        }
+        if let Some(r) = install {
+            self.install_app_update(ctx, r);
+        }
+        if restart {
+            match selfupdate::restart() {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.error = Some(format!("Could not restart: {e}")),
+            }
+        }
     }
 }
 
@@ -1854,6 +2087,7 @@ impl OverseerApp {
                     .collect();
                 let text_color = ui.visuals().text_color();
                 let error_color = ui.visuals().error_fg_color;
+                egui::Frame::new().fill(table_tint(ui)).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
                 log_row(ui, 0, ["Date", "Time", "Message"], ui.visuals().strong_text_color(), true);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 egui::ScrollArea::vertical()
@@ -1876,6 +2110,7 @@ impl OverseerApp {
                             log_row(ui, i, [date, time, msg], color, false).on_hover_text(msg);
                         }
                     });
+                });
             });
         self.log_open = open;
     }
@@ -1890,6 +2125,8 @@ fn log_row(ui: &mut egui::Ui, i: usize, cells: [&str; 3], color: Color32, header
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, LOG_ROW_H), egui::Sense::hover());
     let p = ui.painter_at(rect);
     let v = ui.visuals();
+    // Rows sit on the panel color (the window behind is tinted); odd rows get the stripe.
+    p.rect_filled(rect, 0.0, v.panel_fill);
     if header || i % 2 == 1 {
         p.rect_filled(rect, 0.0, v.faint_bg_color);
     }

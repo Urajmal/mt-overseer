@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>MT Overseer – User Manual</title>
+<style>
+ @page { size: A4; margin: 16mm 16mm 18mm; }
+ body { font: 10.5pt/1.45 "Segoe UI", Arial, sans-serif; color: #1d2430; }
+ h1 { font-size: 22pt; margin: 0 0 2pt; color: #1b3a63; }
+ .sub { color: #5a6678; margin: 0 0 14pt; }
+ h2 { font-size: 13pt; color: #1b3a63; border-bottom: 1.5pt solid #cfdbec; padding-bottom: 2pt; margin: 16pt 0 6pt; break-after: avoid; }
+ h3 { font-size: 11pt; margin: 10pt 0 3pt; break-after: avoid; }
+ p, li { margin: 3pt 0; }
+ ul, ol { padding-left: 16pt; margin: 3pt 0; }
+ code { font: 9.5pt Consolas, monospace; background: #eef3fa; padding: 0 3pt; border-radius: 2pt; }
+ table { border-collapse: collapse; width: 100%; margin: 4pt 0; font-size: 9.8pt; }
+ th, td { border: 0.75pt solid #cfdbec; padding: 3pt 6pt; text-align: left; vertical-align: top; }
+ th { background: #dee8f5; }
+ tr:nth-child(even) td { background: #f5f8fc; }
+ .note { background: #fff6e0; border-left: 3pt solid #e6962a; padding: 4pt 8pt; margin: 6pt 0; }
+ section { break-inside: avoid-page; }
+</style></head><body>
+
+<h1>MT Overseer</h1>
+<p class="sub">User manual · version 0.2.0 · managing MikroTik RouterOS devices for many clients</p>
+
+<h2>1. What the application does</h2>
+<p>MT Overseer is a single Windows program (<code>mt-overseer.exe</code>) that keeps a list of your clients and their MikroTik routers. From one window you can check that routers answer, read and change WiFi settings, check and install RouterOS and firmware updates, make backups, and open Winbox already logged in. It works with RouterOS v6 and v7.</p>
+<p>The app talks to each router directly from your PC. There is no server or cloud in between: whatever your PC can reach (WireGuard tunnel, public IP, LAN), the app can manage.</p>
+
+<h2>2. Starting the application</h2>
+<ul>
+ <li>Run <code>mt-overseer.exe</code>. No installer is needed: copy it anywhere and make a shortcut.</li>
+ <li>On first start the list is empty. Your data is kept per Windows user (see section 6).</li>
+ <li>The circle in the bottom-left corner shows the app version: <b>green</b> up to date, <b>orange</b> a new version is available, <b>grey</b> not checked or no connection. Click it to open <b>Settings</b>.</li>
+</ul>
+
+<h2>3. Clients and devices</h2>
+<h3>Clients (left panel)</h3>
+<ul>
+ <li>Type a name in <i>New client name</i> and press <b>Enter</b> or <b>➕</b>.</li>
+ <li>The number on the right, e.g. <code>(3)</code>, is how many devices the client has.</li>
+ <li>Right-click a client to <b>Rename</b> or <b>Delete</b> it. Deleting removes the client, its devices and their saved passwords from the app only; routers are not changed.</li>
+</ul>
+<h3>Adding a device</h3>
+<p>Select a client, open the <b>Overview</b> tab and click <b>➕ Add device</b>. Fill in:</p>
+<table>
+ <tr><th>Field</th><th>Meaning</th></tr>
+ <tr><td>Name</td><td>Your own name for the device.</td></tr>
+ <tr><td>Host</td><td>IP address or host name of the router (e.g. <code>192.168.2.10</code> through WireGuard, or a public IP).</td></tr>
+ <tr><td>Protocol</td><td><b>REST</b> (HTTP / HTTPS, RouterOS v7 only) or <b>API</b> (8728 / API-SSL 8729, v6 and v7). Use API for v6 routers.</td></tr>
+ <tr><td>Port</td><td>Leave empty for the default (80 / 443 / 8728 / 8729).</td></tr>
+ <tr><td>Username / Password</td><td>A RouterOS user with <i>full</i> rights (needed for updates, backups and WiFi changes).</td></tr>
+ <tr><td>Connection</td><td>Free-text label such as <i>WireGuard</i>, <i>Public IP</i>, <i>LAN</i>.</td></tr>
+</table>
+<p>The router must have the matching service on in <code>/ip service</code> (<code>www</code>, <code>www-ssl</code>, <code>api</code> or <code>api-ssl</code>), and its <code>address</code> / <code>available-from</code> must allow your PC's IP.</p>
+
+<h3>Overview tab</h3>
+<ul>
+ <li><b>Test all</b> / <b>Test selected</b>, or <b>Connect</b> on one row: reads identity, RouterOS version, board and uptime.</li>
+ <li><b>Connect w/ Winbox</b>: opens Winbox and logs in on port 8291 with the saved username and password. Winbox is found automatically; right-click the button (or use Settings) to set its path.</li>
+ <li><b>🔒 HTTPS</b> / <b>🔒 API-SSL</b>: creates a local CA and certificate on the router, enables the encrypted service (limited to the same addresses as the plain service or Winbox), tests it and switches the device to it. After HTTPS works, plain <code>www</code> is disabled.</li>
+ <li><b>Edit</b> / <b>Delete</b> the device entry.</li>
+</ul>
+<h3>WiFi tab</h3>
+<p><b>Read all</b> / <b>Read selected</b> shows SSID, band, frequency, country and state. Tick devices and click <b>Change WiFi…</b> to set SSID, password, country or frequency on all of them at once. Connected WiFi clients drop briefly.</p>
+
+<h2>4. Updates and backups</h2>
+<p>Click <b>⬆ Updates</b> (top of the clients panel). The table lists every device of every client.</p>
+<ul>
+ <li><b>Check all</b> / <b>Check shown</b> / <b>Check</b>: reads installed and latest RouterOS and RouterBOARD firmware. Up to 10 routers are checked at once. <b>Timeout</b> means the router did not answer (full error on hover and in the Log).</li>
+ <li><b>Install</b>: downloads the RouterOS update and <b>reboots</b> the router. Only within the same major version (v6 → v7 is never done from here).</li>
+ <li><b>Firmware</b>: upgrades RouterBOARD firmware and reboots.</li>
+ <li><b>RSC</b>: configuration export (text). <b>BACKUP</b>: binary backup (full restore, incl. users).</li>
+</ul>
+<div class="note"><b>Before updating:</b> make a BACKUP first, update one test device first, and update devices behind the WireGuard hub before the hub itself.</div>
+
+<h2>5. Saving backups</h2>
+<ul>
+ <li>Files are named <code>identity-YYYYMMDD-HHMM.rsc</code> / <code>.backup</code> and saved in the router's <b>Files</b> (in <code>flash/</code> when that folder exists).</li>
+ <li>On RouterOS <b>7.13 or newer</b> the file is also downloaded to <code>Documents\MT Overseer Backups\&lt;client&gt;\</code> and its size is checked.</li>
+ <li>Older routers keep the file on the router only; copy it with Winbox (<i>Files</i>, drag to the PC). FTP is not used.</li>
+ <li>The <b>Backup</b> column shows a green tick and the age of the last downloaded <code>.backup</code>. <b>Backups folder</b> opens the folder.</li>
+ <li>A <code>.backup</code> file contains passwords and keys: keep the folder private and copy it to a safe second place.</li>
+</ul>
+
+<h2>6. Passwords and data</h2>
+<table>
+ <tr><th>What</th><th>Where</th></tr>
+ <tr><td>Clients and devices (no passwords)</td><td><code>%APPDATA%\mt-overseer\clients.json</code></td></tr>
+ <tr><td>Device passwords</td><td>Windows Credential Manager (<i>Control Panel → Credential Manager → Windows Credentials</i>), only for your Windows user</td></tr>
+ <tr><td>Update checks, backup records</td><td><code>%APPDATA%\mt-overseer\updates.json</code></td></tr>
+ <tr><td>Log (last 1000 lines)</td><td><code>%APPDATA%\mt-overseer\log.txt</code></td></tr>
+ <tr><td>Downloaded backups</td><td><code>Documents\MT Overseer Backups\</code></td></tr>
+</table>
+<ul>
+ <li>Passwords are never written into the JSON file. Copying <code>clients.json</code> to another PC copies the device list, but the passwords must be entered again there.</li>
+ <li>When editing a device, leave the password empty to keep the saved one.</li>
+</ul>
+
+<h2>7. Log and Settings</h2>
+<ul>
+ <li><b>Log</b> (bottom-left, or click any status message): every action and error with date and time; errors in red; use the filter box to search.</li>
+ <li><b>⚙ Settings</b>: author, license, source code link, app updates (<b>Check now</b>, <b>Download and install</b>, <b>Restart now</b>, <i>Check at start-up</i>), Winbox path and data locations.</li>
+</ul>
+
+<h2>8. Using it on another PC</h2>
+<p>Another person can use the same <code>mt-overseer.exe</code>, add the same devices and credentials, and connect, as long as their PC can reach the routers: a working WireGuard tunnel for routers behind the hub, and their IP allowed in <code>/ip service</code> (and the firewall) for routers on public IPs.</p>
+
+<h2>9. Troubleshooting</h2>
+<table>
+ <tr><th>Message</th><th>What to check</th></tr>
+ <tr><td>Timeout</td><td>Router off, tunnel down, wrong IP/port, service disabled or limited to another address, firewall.</td></tr>
+ <tr><td>401 / login failed</td><td>Username or password wrong, or user group lacks rights.</td></tr>
+ <tr><td>REST does not work on v6</td><td>REST needs RouterOS v7: switch the device to API.</td></tr>
+ <tr><td>Backup not downloaded</td><td>RouterOS older than 7.13: file stays on the router.</td></tr>
+ <tr><td>Winbox not found</td><td>Settings → Winbox → Change…, point to <code>winbox.exe</code> / <code>WinBox.exe</code>.</td></tr>
+</table>
+</body></html>

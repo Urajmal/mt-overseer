@@ -123,13 +123,26 @@ impl Client {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
     pub clients: Vec<Client>,
     /// Full path to winbox.exe / WinBox.exe; empty = find it automatically.
     #[serde(default)]
     pub winbox_path: String,
+    /// Check GitHub for a newer app version at start-up.
+    #[serde(default = "yes")]
+    pub auto_update_check: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Store { clients: Vec::new(), winbox_path: String::new(), auto_update_check: true }
+    }
 }
 
 impl Store {

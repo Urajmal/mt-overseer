@@ -7,6 +7,7 @@ mod app;
 mod model;
 mod routeros;
 mod secrets;
+mod selfupdate;
 
 use eframe::egui;
 

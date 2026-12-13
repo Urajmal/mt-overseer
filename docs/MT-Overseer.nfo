@@ -1,0 +1,77 @@
+===========================================================================
+   __  __ _____    ___
+  |  \/  |_   _|  / _ \__   _____ _ __ ___  ___  ___ _ __
+  | |\/| | | |   | | | \ \ / / _ \ '__/ __|/ _ \/ _ \ '__|
+  | |  | | | |   | |_| |\ V /  __/ |  \__ \  __/  __/ |
+  |_|  |_| |_|    \___/  \_/ \___|_|  |___/\___|\___|_|
+
+        MikroTik RouterOS manager for many clients  -  v0.2.0
+===========================================================================
+ Author ......: Urajmal
+ Platform ....: Windows 10 / 11 (64-bit), single file mt-overseer.exe
+ Routers .....: RouterOS v6 and v7 (REST, API, API-SSL)
+ License .....: Proprietary, all rights reserved
+ Source ......: github.com/Urajmal/mt-overseer
+===========================================================================
+
+[ WHAT IT DOES ]
+ One window for all clients and their MikroTik routers: test connection,
+ read/change WiFi, check and install RouterOS + firmware updates, make
+ RSC / BACKUP backups, open Winbox already logged in. The app talks to
+ the routers directly from your PC (WireGuard tunnel, public IP, LAN).
+
+[ START ]
+ Run mt-overseer.exe. No installer; copy it anywhere and make a shortcut.
+ Circle bottom-left = app version: green up to date, orange update ready,
+ grey not checked. Click it (or the gear button) for Settings.
+
+[ CLIENTS + DEVICES ]
+ - Left panel: type a client name, Enter. "(n)" = number of devices.
+   Right-click a client to Rename / Delete (routers are not touched).
+ - Overview tab > "Add device": Name, Host/IP, Protocol, Port (empty =
+   default), Username, Password, Connection label.
+     REST  = RouterOS v7 only (www 80 / www-ssl 443)
+     API   = v6 and v7       (api 8728 / api-ssl 8729)
+ - Router needs the service on in /ip service and your IP allowed in
+   address / available-from.
+ - Connect ........... read identity, version, board, uptime
+ - Connect w/ Winbox . open Winbox, log in on port 8291
+ - HTTPS / API-SSL ... make CA + certificate, enable encrypted service,
+                       switch device to it (HTTPS also disables www)
+ - WiFi tab ......... read all / selected, bulk "Change WiFi..."
+
+[ UPDATES + BACKUPS ]  ("Updates" button)
+ - Check: installed vs latest RouterOS + RouterBOARD firmware, 10 at once.
+   "Timeout" = router did not answer (full error in Log / on hover).
+ - Install  = download update + REBOOT (same major only, never v6 -> v7)
+ - Firmware = firmware upgrade + REBOOT
+ - RSC = text export, BACKUP = binary backup (identity-YYYYMMDD-HHMM)
+   saved in router Files (flash/ if present). On RouterOS 7.13+ also
+   downloaded to Documents\MT Overseer Backups\<client>\ . Older routers:
+   copy the file with Winbox > Files. FTP is not used.
+ - Backup first, update one test device first, update devices behind
+   the WireGuard hub before the hub.
+
+[ PASSWORDS + DATA ]
+ Device passwords ... Windows Credential Manager (your Windows user only)
+ Clients/devices .... %APPDATA%\mt-overseer\clients.json (no passwords)
+ Update checks ...... %APPDATA%\mt-overseer\updates.json
+ Log (1000 lines) ... %APPDATA%\mt-overseer\log.txt
+ Backups ............ Documents\MT Overseer Backups\
+ Copying clients.json to another PC copies the list; passwords must be
+ entered again. Editing a device: empty password = keep the saved one.
+ .backup files hold passwords and keys: keep them private.
+
+[ ANOTHER PC ]
+ Same exe + same credentials works if that PC can reach the routers:
+ WireGuard tunnel to the hub, and its IP allowed in /ip service + firewall.
+
+[ TROUBLESHOOTING ]
+ Timeout ........... router off, tunnel down, wrong IP/port, service off
+                     or limited to another IP, firewall
+ 401 / login ....... wrong user/password or not enough rights
+ REST on v6 ........ not supported, switch device to API
+ Backup not saved .. RouterOS < 7.13 keeps it on the router
+ Winbox not found .. Settings > Winbox > Change...
+
+===========================================================================
