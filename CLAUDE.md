@@ -23,9 +23,11 @@ Repo: github.com/Urajmal/mt-overseer (**public**, MIT license in `LICENSE`), bra
 - `model.rs`: `Store` of `Client { devices: Vec<Device> }`, saved as JSON in `%APPDATA%\mt-overseer\clients.json` (atomic write). `Device` has `https` + `api` flags (`Proto`), an optional `port` and a free-text `connection` label. New fields need `#[serde(default)]`. `UpdateCache` (`updates.json`) holds update checks and `backups` (last downloaded `.backup` per device).
 - `secrets.rs`: device passwords in Windows Credential Manager (keyring v3); never in JSON.
 - `selfupdate.rs`: app version (`CARGO_PKG_VERSION`), `AUTHOR`, `LICENSE`, `REPO`. `check()` reads GitHub `releases/latest`; `install()` downloads the `mt-overseer.exe` asset, renames the running exe to `*.old.exe` and puts the new one in place; `restart()`; `cleanup()` removes the `.old.exe` at start. Only works while the repo/releases are public (private → 404, shown as grey circle).
+- `theme.rs`: muted light theme (`theme::apply` at start-up) and status colors `GREEN`/`AMBER`/`RED`/`BLUE`/`TINT`. Fonts are read at runtime from `C:\Windows\Fonts` (Segoe UI body, Segoe UI Semibold headings = family `semibold`, Cascadia Mono/Consolas monospace, Segoe UI Symbol fallback), never bundled; falls back to egui fonts.
 - `log.rs`: `Log` (last 1000 lines in `%APPDATA%\mt-overseer\log.txt`, `YYYY-MM-DD HH:MM:SS  message`, errors prefixed `ERROR `; the file is trimmed at 1200 lines).
 
 ## egui 0.38 notes (the API changed recently)
+- Overview and Updates tables are `egui_extras::TableBuilder` via `resizable_table()` (resizable columns, `vscroll(false)` inside `tinted_table`'s ScrollArea). Column widths and the window size/position persist through eframe `persistence` (`persist_window`, app_id `mt-overseer`; egui_extras `serde` feature). WiFi tab still uses `egui::Grid`.
 - `eframe::App::ui(&mut self, ui, frame)` replaces `update`. Panels are `egui::Panel::left/right/top/bottom(...).show(root_ui, ..)`, and side width is set with `default_size`/`size_range`.
 - Close menus with `ui.close()`.
 - In a side panel, don't use a bare `ui.with_layout(right_to_left)`: it takes the full height. Use `allocate_ui_with_layout(vec2(w, row_h), ...)`. Never size a widget wider than `available_width()`, or the panel grows on every frame.

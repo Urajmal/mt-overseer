@@ -9,7 +9,8 @@ use eframe::egui::{self, Align2, Color32, RichText, TextEdit};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-const GREEN: Color32 = Color32::from_rgb(60, 170, 90);
+use crate::theme::{AMBER, BLUE, GREEN};
+use egui_extras::{Column, TableBuilder};
 
 /// How many routers are checked for updates at the same time.
 const PARALLEL_CHECKS: usize = 10;
@@ -259,6 +260,7 @@ impl OverseerApp {
                 true,
             ),
         };
+        crate::theme::apply(&cc.egui_ctx);
         let selected_client = store.clients.first().map(|c| c.id.clone());
         let mut app = Self {
             store,
@@ -894,107 +896,123 @@ impl OverseerApp {
     }
 
     fn overview_grid(&self, ui: &mut egui::Ui, client: &Client, cid: &str, actions: &mut Vec<Action>) {
-        egui::Grid::new("devices")
-            .striped(true)
-            .num_columns(11)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
-                self.select_all_checkbox(ui, client, actions);
+        const ROW_H: f32 = 30.0;
+        let mut table = resizable_table(ui, "overview_table").column(Column::exact(26.0));
+        for w in [120.0, 90.0, 170.0, 110.0, 80.0, 90.0, 90.0, 120.0] {
+            table = table.column(Column::initial(w).at_least(50.0).clip(true));
+        }
+        table
+            .column(Column::remainder().at_least(330.0))
+            .header(ROW_H, |mut r| {
+                r.col(|ui| self.select_all_checkbox(ui, client, actions));
                 for h in ["Name", "Connection", "Address", "Identity", "RouterOS", "Board", "Uptime", "Status", ""] {
-                    ui.strong(h);
+                    r.col(|ui| {
+                        ui.strong(h);
+                    });
                 }
-                ui.end_row();
-
+            })
+            .body(|mut body| {
                 for d in &client.devices {
-                    self.device_checkbox(ui, d, actions);
-                    ui.label(&d.name);
-                    ui.label(&d.connection);
-                    if d.https {
-                        ui.label(format!("🔒 {}", d.display_addr()));
-                    } else {
-                        ui.label(d.display_addr());
-                    }
-                    match self.status.get(&d.id) {
-                        Some(Status::Online(i)) => {
-                            ui.label(&i.identity);
-                            ui.label(&i.version);
-                            ui.label(&i.board);
-                            ui.label(&i.uptime);
-                            ui.colored_label(GREEN, "● Online");
-                        }
-                        Some(Status::Checking) => {
-                            for _ in 0..4 {
-                                ui.weak("…");
-                            }
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Checking");
-                            });
-                        }
-                        Some(Status::Working(what)) => {
-                            for _ in 0..4 {
-                                ui.weak("…");
-                            }
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(what);
-                            });
-                        }
-                        Some(Status::Failed(e)) => {
-                            for _ in 0..4 {
-                                ui.weak("—");
-                            }
-                            error_label(ui, e);
-                        }
-                        None => {
-                            for _ in 0..4 {
-                                ui.weak("—");
-                            }
-                            ui.weak("Not checked");
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Connect")
-                            .on_hover_text("Connect to the device and read its identity, version and uptime")
-                            .clicked()
-                        {
-                            actions.push(Action::Test(vec![d.clone()]));
-                        }
-                        let wb = ui
-                            .small_button("Connect w/ Winbox")
-                            .on_hover_text("Open Winbox and log in to this device on port 8291.\nRight-click to set the Winbox path.");
-                        if wb.clicked() {
-                            actions.push(Action::Winbox(d.clone()));
-                        }
-                        wb.context_menu(|ui| {
-                            if ui.button("Set Winbox path…").clicked() {
-                                actions.push(Action::SetWinboxPath);
-                                ui.close();
+                    body.row(ROW_H, |mut row| {
+                        row.col(|ui| self.device_checkbox(ui, d, actions));
+                        row.col(|ui| {
+                            ui.label(&d.name);
+                        });
+                        row.col(|ui| {
+                            ui.label(&d.connection);
+                        });
+                        row.col(|ui| {
+                            if d.https {
+                                ui.label(format!("🔒 {}", d.display_addr()));
+                            } else {
+                                ui.label(d.display_addr());
                             }
                         });
-                        if !d.https {
-                            let (label, tip) = if d.api {
-                                ("🔒 API-SSL", "Create a certificate on the router, enable api-ssl and switch this device to it")
-                            } else {
-                                ("🔒 HTTPS", "Create a certificate on the router, enable www-ssl and switch this device to it")
-                            };
-                            if ui.small_button(label).on_hover_text(tip).clicked() {
-                                actions.push(Action::Ask(Confirm::Secure(d.clone())));
+                        let status = self.status.get(&d.id);
+                        let fill = match status {
+                            Some(Status::Checking | Status::Working(_)) => "…",
+                            _ => "—",
+                        };
+                        let info = match status {
+                            Some(Status::Online(i)) => Some(i),
+                            _ => None,
+                        };
+                        for field in [
+                            info.map(|i| &i.identity),
+                            info.map(|i| &i.version),
+                            info.map(|i| &i.board),
+                            info.map(|i| &i.uptime),
+                        ] {
+                            row.col(|ui| match field {
+                                Some(t) => {
+                                    ui.label(t);
+                                }
+                                None => {
+                                    ui.weak(fill);
+                                }
+                            });
+                        }
+                        row.col(|ui| match status {
+                            Some(Status::Online(_)) => {
+                                ui.colored_label(GREEN, "● Online");
                             }
-                        }
-                        if ui.small_button("Edit").clicked() {
-                            actions.push(Action::EditDevice(cid.to_string(), d.clone()));
-                        }
-                        if ui.small_button("Delete").clicked() {
-                            actions.push(Action::Ask(Confirm::DeleteDevice {
-                                client_id: cid.to_string(),
-                                device_id: d.id.clone(),
-                            }));
-                        }
+                            Some(Status::Checking) => {
+                                ui.spinner();
+                                ui.label("Checking");
+                            }
+                            Some(Status::Working(what)) => {
+                                ui.spinner();
+                                ui.label(what);
+                            }
+                            Some(Status::Failed(e)) => error_label(ui, e),
+                            None => {
+                                ui.weak("Not checked");
+                            }
+                        });
+                        row.col(|ui| self.device_buttons(ui, d, cid, actions));
                     });
-                    ui.end_row();
                 }
             });
+    }
+
+    fn device_buttons(&self, ui: &mut egui::Ui, d: &Device, cid: &str, actions: &mut Vec<Action>) {
+        if ui.small_button("Connect")
+            .on_hover_text("Connect to the device and read its identity, version and uptime")
+            .clicked()
+        {
+            actions.push(Action::Test(vec![d.clone()]));
+        }
+        let wb = ui
+            .small_button("Connect w/ Winbox")
+            .on_hover_text("Open Winbox and log in to this device on port 8291.\nRight-click to set the Winbox path.");
+        if wb.clicked() {
+            actions.push(Action::Winbox(d.clone()));
+        }
+        wb.context_menu(|ui| {
+            if ui.button("Set Winbox path…").clicked() {
+                actions.push(Action::SetWinboxPath);
+                ui.close();
+            }
+        });
+        if !d.https {
+            let (label, tip) = if d.api {
+                ("🔒 API-SSL", "Create a certificate on the router, enable api-ssl and switch this device to it")
+            } else {
+                ("🔒 HTTPS", "Create a certificate on the router, enable www-ssl and switch this device to it")
+            };
+            if ui.small_button(label).on_hover_text(tip).clicked() {
+                actions.push(Action::Ask(Confirm::Secure(d.clone())));
+            }
+        }
+        if ui.small_button("Edit").clicked() {
+            actions.push(Action::EditDevice(cid.to_string(), d.clone()));
+        }
+        if ui.small_button("Delete").clicked() {
+            actions.push(Action::Ask(Confirm::DeleteDevice {
+                client_id: cid.to_string(),
+                device_id: d.id.clone(),
+            }));
+        }
     }
 
     fn wifi_grid(&self, ui: &mut egui::Ui, client: &Client, actions: &mut Vec<Action>) {
@@ -1422,13 +1440,22 @@ fn update_error_label(ui: &mut egui::Ui, e: &str) {
     }
 }
 
+/// A striped table whose columns can be dragged wider/narrower; widths are remembered
+/// (egui memory is saved by eframe). Scrolling is left to the surrounding `tinted_table`.
+fn resizable_table<'a>(ui: &'a mut egui::Ui, id: &str) -> TableBuilder<'a> {
+    TableBuilder::new(ui)
+        .id_salt(id)
+        .striped(true)
+        .resizable(true)
+        .vscroll(false)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+}
+
 /// Light blue-gray behind all tables (Overview, WiFi, Updates, Log).
 fn table_tint(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(30, 38, 50)
-    } else {
-        Color32::from_rgb(222, 232, 245)
-    }
+    let _ = ui;
+    crate::theme::TINT
+
 }
 
 /// A scrollable table area on a tinted background; the rows themselves sit on the
@@ -1525,9 +1552,9 @@ impl OverseerApp {
             AppUpdate::Idle => (Color32::GRAY, format!("v{v}: not checked for updates")),
             AppUpdate::Checking => (Color32::GRAY, format!("v{v}: checking GitHub…")),
             AppUpdate::UpToDate(_) => (GREEN, format!("v{v}: up to date")),
-            AppUpdate::Available(r) => (Color32::from_rgb(230, 150, 30), format!("v{v}: version {} is available", r.version)),
-            AppUpdate::Installing(r) => (Color32::from_rgb(230, 150, 30), format!("Installing {}…", r.version)),
-            AppUpdate::Installed(r) => (Color32::from_rgb(70, 130, 220), format!("{} installed: restart to use it", r.version)),
+            AppUpdate::Available(r) => (AMBER, format!("v{v}: version {} is available", r.version)),
+            AppUpdate::Installing(r) => (AMBER, format!("Installing {}…", r.version)),
+            AppUpdate::Installed(r) => (BLUE, format!("{} installed: restart to use it", r.version)),
             AppUpdate::Failed(e) => (Color32::GRAY, format!("v{v}: update check failed: {e}")),
         };
         let busy = matches!(self.app_update, AppUpdate::Checking | AppUpdate::Installing(_));
@@ -1597,7 +1624,7 @@ impl OverseerApp {
                         ui.colored_label(GREEN, format!("● Up to date (latest release {})", r.version));
                     }
                     AppUpdate::Available(r) => {
-                        ui.colored_label(Color32::from_rgb(230, 150, 30), format!("● Version {} is available", r.version));
+                        ui.colored_label(AMBER, format!("● Version {} is available", r.version));
                         if !r.notes.is_empty() {
                             egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| ui.label(&r.notes));
                         }
@@ -1615,7 +1642,7 @@ impl OverseerApp {
                         });
                     }
                     AppUpdate::Installed(r) => {
-                        ui.colored_label(Color32::from_rgb(70, 130, 220), format!("● {} installed.", r.version));
+                        ui.colored_label(BLUE, format!("● {} installed.", r.version));
                         restart = ui.button("Restart now").clicked();
                     }
                     AppUpdate::Failed(e) => {
@@ -1857,150 +1884,167 @@ impl OverseerApp {
                 ui.separator();
 
                 tinted_table(ui, "updates_scroll", |ui| {
-                    egui::Grid::new("updates_grid")
-                        .striped(true)
-                        .num_columns(10)
-                        .spacing([14.0, 6.0])
-                        .show(ui, |ui| {
+                    const ROW_H: f32 = 30.0;
+                    let mut table = resizable_table(ui, "updates_table");
+                    for w in [120.0, 140.0, 120.0, 80.0, 90.0, 90.0, 130.0, 170.0, 100.0, 90.0] {
+                        table = table.column(Column::initial(w).at_least(50.0).clip(true));
+                    }
+                    table
+                        .column(Column::remainder().at_least(300.0))
+                        .header(ROW_H, |mut r| {
                             for h in [
                                 "Client", "Device", "Board", "Channel", "Installed", "Latest", "Firmware",
                                 "Status", "Last checked", "Backup", "",
                             ] {
-                                ui.strong(h);
+                                r.col(|ui| {
+                                    ui.strong(h);
+                                });
                             }
-                            ui.end_row();
-
+                        })
+                        .body(|mut body| {
                             for (client, d, check) in &rows {
-                                ui.label(*client);
-                                ui.label(&d.name).on_hover_text(d.display_addr());
                                 let pending = self.update_pending.contains(&d.id);
                                 let upgrade = self.upgrades.get(&d.id);
                                 let busy = pending || matches!(upgrade, Some(Upgrade::Running(_)));
-                                match check.map(|c| &c.result) {
-                                    Some(Ok(u)) => {
-                                        ui.label(&u.board);
-                                        ui.label(&u.channel);
-                                        ui.label(&u.installed);
-                                        match &u.latest {
-                                            Some(l) if u.update_available() => {
-                                                ui.colored_label(warn, l);
-                                            }
-                                            Some(l) => {
-                                                ui.label(l);
-                                            }
-                                            None => {
-                                                ui.weak("?");
+                                let info = check.and_then(|c| c.result.as_ref().ok());
+                                body.row(ROW_H, |mut row| {
+                                    row.col(|ui| {
+                                        ui.label(*client);
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(&d.name).on_hover_text(d.display_addr());
+                                    });
+                                    let dash = |ui: &mut egui::Ui| {
+                                        ui.weak("—");
+                                    };
+                                    match info {
+                                        Some(u) => {
+                                            row.col(|ui| {
+                                                ui.label(&u.board);
+                                            });
+                                            row.col(|ui| {
+                                                ui.label(&u.channel);
+                                            });
+                                            row.col(|ui| {
+                                                ui.label(&u.installed);
+                                            });
+                                            row.col(|ui| match &u.latest {
+                                                Some(l) if u.update_available() => {
+                                                    ui.colored_label(warn, l);
+                                                }
+                                                Some(l) => {
+                                                    ui.label(l);
+                                                }
+                                                None => {
+                                                    ui.weak("?");
+                                                }
+                                            });
+                                            row.col(|ui| match (&u.fw_current, &u.fw_upgrade) {
+                                                (Some(c), Some(up)) if u.firmware_pending() => {
+                                                    ui.colored_label(warn, format!("{c} → {up}"));
+                                                }
+                                                (Some(c), _) => {
+                                                    ui.label(c);
+                                                }
+                                                _ => dash(ui),
+                                            });
+                                        }
+                                        None => {
+                                            for _ in 0..5 {
+                                                row.col(dash);
                                             }
                                         }
-                                        match (&u.fw_current, &u.fw_upgrade) {
-                                            (Some(c), Some(up)) if u.firmware_pending() => {
-                                                ui.colored_label(warn, format!("{c} → {up}"));
-                                            }
-                                            (Some(c), _) => {
-                                                ui.label(c);
-                                            }
-                                            _ => {
-                                                ui.weak("—");
-                                            }
-                                        }
+                                    }
+                                    row.col(|ui| {
                                         if pending {
                                             checking(ui);
-                                        } else if let Some(up) = upgrade {
+                                        } else if let (Some(up), Some(_)) = (upgrade, info) {
                                             upgrade_label(ui, up);
                                         } else {
-                                            let mut parts = Vec::new();
-                                            if u.update_available() {
-                                                parts.push("RouterOS update");
+                                            match check.map(|c| &c.result) {
+                                                Some(Ok(u)) => {
+                                                    let mut parts = Vec::new();
+                                                    if u.update_available() {
+                                                        parts.push("RouterOS update");
+                                                    }
+                                                    if u.firmware_pending() {
+                                                        parts.push("firmware upgrade");
+                                                    }
+                                                    let resp = if !parts.is_empty() {
+                                                        ui.colored_label(warn, format!("⬆ {}", parts.join(" + ")))
+                                                    } else if u.latest.is_none() {
+                                                        ui.colored_label(ui.visuals().error_fg_color, "? Latest unknown")
+                                                    } else {
+                                                        ui.colored_label(GREEN, "● Up to date")
+                                                    };
+                                                    if !u.note.is_empty() {
+                                                        resp.on_hover_text(&u.note);
+                                                    }
+                                                }
+                                                Some(Err(e)) => update_error_label(ui, e),
+                                                None => {
+                                                    ui.weak("Not checked");
+                                                }
                                             }
-                                            if u.firmware_pending() {
-                                                parts.push("firmware upgrade");
-                                            }
-                                            let resp = if !parts.is_empty() {
-                                                ui.colored_label(warn, format!("⬆ {}", parts.join(" + ")))
-                                            } else if u.latest.is_none() {
-                                                ui.colored_label(ui.visuals().error_fg_color, "? Latest unknown")
-                                            } else {
-                                                ui.colored_label(GREEN, "● Up to date")
-                                            };
-                                            if !u.note.is_empty() {
-                                                resp.on_hover_text(&u.note);
-                                            }
                                         }
-                                    }
-                                    Some(Err(e)) => {
-                                        for _ in 0..5 {
-                                            ui.weak("—");
+                                    });
+                                    row.col(|ui| {
+                                        match check {
+                                            Some(c) => ui.label(ago(c.checked_at)),
+                                            None => ui.weak("never"),
+                                        };
+                                    });
+                                    row.col(|ui| {
+                                        match self.update_cache.backups.get(&d.id) {
+                                            Some(b) => ui
+                                                .colored_label(GREEN, format!("✔ {}", ago(b.at)))
+                                                .on_hover_text(format!(".backup downloaded to {}", b.path)),
+                                            None => ui.weak("—").on_hover_text("No .backup downloaded yet"),
+                                        };
+                                    });
+                                    row.col(|ui| {
+                                        if ui.add_enabled(!busy, egui::Button::new("Check").small()).clicked() {
+                                            to_check.push((*d).clone());
                                         }
-                                        if pending {
-                                            checking(ui);
-                                        } else {
-                                            update_error_label(ui, e);
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("RSC").small())
+                                            .on_hover_text("Save a configuration export (.rsc) in the router's Files and download it to the PC")
+                                            .clicked()
+                                        {
+                                            to_backup.push((client.to_string(), (*d).clone(), false));
                                         }
-                                    }
-                                    None => {
-                                        for _ in 0..5 {
-                                            ui.weak("—");
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("BACKUP").small())
+                                            .on_hover_text("Save a binary backup (.backup) in the router's Files and download it to the PC")
+                                            .clicked()
+                                        {
+                                            to_backup.push((client.to_string(), (*d).clone(), true));
                                         }
-                                        if pending {
-                                            checking(ui);
-                                        } else {
-                                            ui.weak("Not checked");
-                                        }
-                                    }
-                                }
-                                match check {
-                                    Some(c) => ui.label(ago(c.checked_at)),
-                                    None => ui.weak("never"),
-                                };
-                                match self.update_cache.backups.get(&d.id) {
-                                    Some(b) => ui
-                                        .colored_label(GREEN, format!("✔ {}", ago(b.at)))
-                                        .on_hover_text(format!(".backup downloaded to {}", b.path)),
-                                    None => ui.weak("—").on_hover_text("No .backup downloaded yet"),
-                                };
-                                ui.horizontal(|ui| {
-                                    if ui.add_enabled(!busy, egui::Button::new("Check").small()).clicked() {
-                                        to_check.push((*d).clone());
-                                    }
-                                    if ui
-                                        .add_enabled(!busy, egui::Button::new("RSC").small())
-                                        .on_hover_text("Save a configuration export (.rsc) in the router's Files and download it to the PC")
-                                        .clicked()
-                                    {
-                                        to_backup.push((client.to_string(), (*d).clone(), false));
-                                    }
-                                    if ui
-                                        .add_enabled(!busy, egui::Button::new("BACKUP").small())
-                                        .on_hover_text("Save a binary backup (.backup) in the router's Files and download it to the PC")
-                                        .clicked()
-                                    {
-                                        to_backup.push((client.to_string(), (*d).clone(), true));
-                                    }
-                                    let Some(Ok(u)) = check.map(|c| &c.result) else { return };
-                                    if let Some(l) = u.latest.as_ref().filter(|_| u.update_available()) {
-                                        let same_major = l.split('.').next() == u.installed.split('.').next();
-                                        let what = format!("{} → {l}", u.installed);
-                                        let b = ui
-                                            .add_enabled(!busy && same_major, egui::Button::new("Install").small())
-                                            .on_hover_text(format!("Download and install RouterOS {what}, then reboot"))
-                                            .on_disabled_hover_text("A major upgrade (v6 → v7) is not done from here");
-                                        if b.clicked() {
-                                            ask = Some(Confirm::InstallUpdate((*d).clone(), what));
-                                        }
-                                    }
-                                    if let (Some(c), Some(up)) = (&u.fw_current, &u.fw_upgrade) {
-                                        if u.firmware_pending() {
-                                            let what = format!("{c} → {up}");
+                                        let Some(u) = info else { return };
+                                        if let Some(l) = u.latest.as_ref().filter(|_| u.update_available()) {
+                                            let same_major = l.split('.').next() == u.installed.split('.').next();
+                                            let what = format!("{} → {l}", u.installed);
                                             let b = ui
-                                                .add_enabled(!busy, egui::Button::new("Firmware").small())
-                                                .on_hover_text(format!("Upgrade firmware {what}, then reboot"));
+                                                .add_enabled(!busy && same_major, egui::Button::new("Install").small())
+                                                .on_hover_text(format!("Download and install RouterOS {what}, then reboot"))
+                                                .on_disabled_hover_text("A major upgrade (v6 → v7) is not done from here");
                                             if b.clicked() {
-                                                ask = Some(Confirm::UpgradeFirmware((*d).clone(), what));
+                                                ask = Some(Confirm::InstallUpdate((*d).clone(), what));
                                             }
                                         }
-                                    }
+                                        if let (Some(c), Some(up)) = (&u.fw_current, &u.fw_upgrade) {
+                                            if u.firmware_pending() {
+                                                let what = format!("{c} → {up}");
+                                                let b = ui
+                                                    .add_enabled(!busy, egui::Button::new("Firmware").small())
+                                                    .on_hover_text(format!("Upgrade firmware {what}, then reboot"));
+                                                if b.clicked() {
+                                                    ask = Some(Confirm::UpgradeFirmware((*d).clone(), what));
+                                                }
+                                            }
+                                        }
+                                    });
                                 });
-                                ui.end_row();
                             }
                         });
                     if rows.is_empty() {

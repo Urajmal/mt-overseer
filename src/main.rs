@@ -8,6 +8,7 @@ mod model;
 mod routeros;
 mod secrets;
 mod selfupdate;
+mod theme;
 
 use eframe::egui;
 
@@ -15,8 +16,11 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MT Overseer")
+            .with_app_id("mt-overseer")
             .with_inner_size([1150.0, 700.0])
             .with_min_inner_size([800.0, 480.0]),
+        // Window size and position are saved on exit and restored at start.
+        persist_window: true,
         ..Default::default()
     };
     eframe::run_native(
