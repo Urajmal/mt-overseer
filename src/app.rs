@@ -793,23 +793,9 @@ impl OverseerApp {
             return;
         }
 
-        // Tinted tab background; the device rows sit on the normal panel color so
-        // their light/dark stripes stay distinct from it.
-        let tint = if ui.visuals().dark_mode {
-            egui::Color32::from_rgb(30, 38, 50)
-        } else {
-            egui::Color32::from_rgb(222, 232, 245)
-        };
-        let rows_bg = ui.visuals().panel_fill;
-        egui::Frame::new().fill(tint).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().fill(rows_bg).inner_margin(4.0).corner_radius(3.0).show(ui, |ui| {
-                    match self.tab {
-                        Tab::Overview => self.overview_grid(ui, client, &cid, actions),
-                        Tab::Wifi => self.wifi_grid(ui, client, actions),
-                    }
-                });
-            });
+        tinted_table(ui, "devices_scroll", |ui| match self.tab {
+            Tab::Overview => self.overview_grid(ui, client, &cid, actions),
+            Tab::Wifi => self.wifi_grid(ui, client, actions),
         });
     }
 
@@ -1284,10 +1270,15 @@ impl OverseerApp {
                     "On \"{}\" the app will:\n\
                      1. create a local CA \"mt-overseer-ca\" and a certificate \"mt-overseer-https\" (once),\n\
                      2. enable {service} with it, limited to the same addresses as {plain} or Winbox,\n\
-                     3. connect over {service} and switch this device to it.\n\n\
-                     {plain} stays enabled: turn it off yourself once {service} works.\n\
+                     3. connect over {service} and switch this device to it,\n\
+                     4. {}\n\n\
                      Firewall rules are not changed. On old devices, signing can take a minute.",
-                    d.name
+                    d.name,
+                    if d.api {
+                        format!("{plain} stays enabled: turn it off yourself once {service} works.")
+                    } else {
+                        format!("disable plain {plain} (HTTP) once {service} works.")
+                    }
                 )
             }
             Confirm::InstallUpdate(d, what) => format!(
@@ -1339,6 +1330,33 @@ fn error_label(ui: &mut egui::Ui, e: &str) {
     let short = if short.len() < e.len() { format!("{short}…") } else { short };
     ui.colored_label(ui.visuals().error_fg_color, format!("● {short}"))
         .on_hover_text(e);
+}
+
+/// Update-check error for the table: just "Timeout" when the router did not answer
+/// (the full text is in the log and on hover).
+fn update_error_label(ui: &mut egui::Ui, e: &str) {
+    let l = e.to_lowercase();
+    if l.contains("timed out") || l.contains("timeout") {
+        ui.colored_label(ui.visuals().error_fg_color, "● Timeout").on_hover_text(e);
+    } else {
+        error_label(ui, e);
+    }
+}
+
+/// A scrollable table area on a tinted background; the rows themselves sit on the
+/// panel color so their light/dark stripes stay easy to tell apart.
+fn tinted_table(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let tint = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(30, 38, 50)
+    } else {
+        egui::Color32::from_rgb(222, 232, 245)
+    };
+    let rows_bg = ui.visuals().panel_fill;
+    egui::Frame::new().fill(tint).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().fill(rows_bg).inner_margin(4.0).corner_radius(3.0).show(ui, add);
+        });
+    });
 }
 
 impl eframe::App for OverseerApp {
@@ -1605,7 +1623,7 @@ impl OverseerApp {
                 ui.weak("Check only reads versions. RSC / BACKUP save a backup on the router and, on RouterOS 7.13+, download it to Documents\\MT Overseer Backups. Install / Firmware ask first, then reboot the router.");
                 ui.separator();
 
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                tinted_table(ui, "updates_scroll", |ui| {
                     egui::Grid::new("updates_grid")
                         .striped(true)
                         .num_columns(10)
@@ -1683,7 +1701,7 @@ impl OverseerApp {
                                         if pending {
                                             checking(ui);
                                         } else {
-                                            error_label(ui, e);
+                                            update_error_label(ui, e);
                                         }
                                     }
                                     None => {

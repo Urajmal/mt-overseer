@@ -38,7 +38,7 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
 ## Status
 Done:
 - Clients/devices, v6 + v7 (REST/API), connection label, Enable HTTPS/API-SSL button.
-- Overview: per-device **Connect w/ Winbox** (runs `winbox <host> <user> <password>`, port 8291; path in `Store.winbox_path`, auto-found under Program Files/home, right-click to set). Tab area has a tinted background; rows sit on panel color. Client list shows the device count right-aligned (`client_row`).
+- Overview: per-device **Connect w/ Winbox** (runs `winbox <host> <user> <password>`, port 8291; path in `Store.winbox_path`, auto-found under Program Files/home, right-click to set). Tables (Overview, WiFi, Updates) use `tinted_table()`: tinted background, rows on panel color. **HTTPS** button: after www-ssl is verified it also disables plain `www` (API-SSL leaves `api` on). Updates window shows just "Timeout" for timed-out checks (`update_error_label`; full error on hover and in the log). Client list shows the device count right-aligned (`client_row`).
 - Overview: per-device **Connect** button (reads identity/version/uptime, `Action::Test`); **Test all** / **Test selected** at the top.
 - WiFi tab: read + bulk change.
 - Updates window: check (cache in `updates.json`), per-device **Install** (download + reboot, same major only) and **Firmware** (upgrade + reboot) with confirm (not yet tested on a real router).

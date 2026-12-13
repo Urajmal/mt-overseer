@@ -347,6 +347,20 @@ impl RouterOs {
         Ok((note, port))
     }
 
+    /// Sets `/ip service <name> disabled=yes` (no-op if it is already disabled).
+    fn disable_service(&self, name: &str) -> Result<(), String> {
+        let services = self.get("/ip/service")?;
+        let svc = services
+            .as_array()
+            .and_then(|a| a.iter().find(|s| st(s, "name") == name))
+            .ok_or_else(|| format!("service {name} not found"))?;
+        if st(svc, "disabled") == "true" {
+            return Ok(());
+        }
+        self.patch(&format!("/ip/service/{}", st(svc, ".id")), json!({ "disabled": "true" }))?;
+        Ok(())
+    }
+
     /// Enables the secure service, then proves it works by connecting over it.
     /// Returns the updated device (switched to the secure protocol), its info and a note.
     pub fn switch_to_secure(&self, device: &Device) -> Result<(Device, DeviceInfo, String), String> {
@@ -357,11 +371,17 @@ impl RouterOs {
         if port != secure.default_port() {
             secure.port = Some(port);
         }
-        let info = RouterOs::new(&secure, self.pass.clone())
-            .and_then(|ros| ros.info())
-            .map_err(|e| {
-                format!("{note}, but connecting over it failed: {e}. Check the firewall allows port {port}.")
-            })?;
+        let fail = |e: String| format!("{note}, but connecting over it failed: {e}. Check the firewall allows port {port}.");
+        let ros = RouterOs::new(&secure, self.pass.clone()).map_err(fail)?;
+        let info = ros.info().map_err(fail)?;
+        let mut note = note;
+        // HTTPS works: turn plain HTTP (www) off, over the new secure connection.
+        if !device.api {
+            note = match ros.disable_service("www") {
+                Ok(()) => format!("{note}; plain www disabled"),
+                Err(e) => format!("{note}; ⚠ could not disable www: {e}"),
+            };
+        }
         Ok((secure, info, note))
     }
 }
