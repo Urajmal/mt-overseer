@@ -54,6 +54,7 @@ enum Msg {
     Secured(Device, Result<(Device, DeviceInfo, String), String>),
     Updates(Device, Result<UpdateInfo, String>),
     Upgraded(Device, Result<String, String>),
+    BackedUp(Device, Result<String, String>),
 }
 
 struct DeviceEditor {
@@ -342,6 +343,13 @@ impl OverseerApp {
                     Err(e) => self.error = Some(format!("{}: {e}", d.name)),
                 }
                 self.upgrades.insert(d.id, Upgrade::Done(r));
+            }
+            Msg::BackedUp(d, r) => {
+                match r {
+                    Ok(note) => self.notice = Some(format!("{}: {note}.", d.name)),
+                    Err(e) => self.error = Some(format!("{}: {e}", d.name)),
+                }
+                self.upgrades.remove(&d.id);
             }
             Msg::WifiApplied(d, r) => {
                 let s = match r {
@@ -1276,6 +1284,7 @@ impl OverseerApp {
         let mut open = true;
         let mut to_check: Vec<Device> = Vec::new();
         let mut ask: Option<Confirm> = None;
+        let mut to_backup: Vec<(Device, bool)> = Vec::new();
         let total: usize = self.store.clients.iter().map(|c| c.devices.len()).sum();
         let warn = ctx.global_style().visuals.warn_fg_color;
 
@@ -1343,7 +1352,7 @@ impl OverseerApp {
                         ui.label(format!("Checking {} device(s)…", self.update_pending.len()));
                     }
                 });
-                ui.weak("Check only reads versions. Install / Firmware ask first, then reboot the router.");
+                ui.weak("Check only reads versions. RSC / BACKUP save a backup in the router's Files. Install / Firmware ask first, then reboot the router.");
                 ui.separator();
 
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -1446,6 +1455,20 @@ impl OverseerApp {
                                     if ui.add_enabled(!busy, egui::Button::new("Check").small()).clicked() {
                                         to_check.push((*d).clone());
                                     }
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("RSC").small())
+                                        .on_hover_text("Save a configuration export (.rsc) in the router's Files")
+                                        .clicked()
+                                    {
+                                        to_backup.push(((*d).clone(), false));
+                                    }
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("BACKUP").small())
+                                        .on_hover_text("Save a binary backup (.backup) in the router's Files")
+                                        .clicked()
+                                    {
+                                        to_backup.push(((*d).clone(), true));
+                                    }
                                     let Some(Ok(u)) = check.map(|c| &c.result) else { return };
                                     if let Some(l) = u.latest.as_ref().filter(|_| u.update_available()) {
                                         let same_major = l.split('.').next() == u.installed.split('.').next();
@@ -1485,6 +1508,15 @@ impl OverseerApp {
         }
         if !to_check.is_empty() {
             self.check_updates(ctx, to_check);
+        }
+        for (d, binary) in to_backup {
+            if binary {
+                self.upgrades.insert(d.id.clone(), Upgrade::Running("Saving backup…"));
+                self.run(ctx, d, |ros| ros.backup_binary(), Msg::BackedUp);
+            } else {
+                self.upgrades.insert(d.id.clone(), Upgrade::Running("Exporting .rsc…"));
+                self.run(ctx, d, |ros| ros.backup_rsc(), Msg::BackedUp);
+            }
         }
     }
 }

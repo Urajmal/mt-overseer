@@ -966,6 +966,60 @@ impl RouterOs {
         Ok(format!("Firmware {current} → {upgrade} written; rebooting"))
     }
 
+    /// `/export file=...`: saves a text configuration export (.rsc) in the router's Files.
+    pub fn backup_rsc(&self) -> Result<String, String> {
+        let name = self.backup_name()?;
+        self.slow.set(true);
+        let r = self.post("/export", json!({ "file": name }));
+        self.slow.set(false);
+        r.map_err(|e| format!("Export failed: {e}"))?;
+        self.wait_for_file(&format!("{name}.rsc"))
+    }
+
+    /// `/system/backup/save name=...`: saves a binary backup (.backup) in the router's Files.
+    pub fn backup_binary(&self) -> Result<String, String> {
+        let name = self.backup_name()?;
+        self.slow.set(true);
+        let r = self.post("/system/backup/save", json!({ "name": name }));
+        self.slow.set(false);
+        r.map_err(|e| format!("Backup failed: {e}"))?;
+        self.wait_for_file(&format!("{name}.backup"))
+    }
+
+    /// `<flash/>identity-YYYYMMDD-HHMM` (UTC). Devices with a `flash` folder keep the root
+    /// in RAM, so the file goes into `flash/` there to survive a reboot.
+    fn backup_name(&self) -> Result<String, String> {
+        let id = one(self.get("/system/identity")?);
+        let ident: String = st(&id, "name")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let ident = if ident.is_empty() { "router".to_string() } else { ident };
+        let files = self.get("/file")?;
+        let has_flash = files.as_array().is_some_and(|a| {
+            a.iter().any(|f| st(f, "name") == "flash" && st(f, "type").contains("directory"))
+        });
+        let prefix = if has_flash { "flash/" } else { "" };
+        Ok(format!("{prefix}{ident}-{}", utc_stamp()))
+    }
+
+    /// The router writes the file in the background; wait until it shows up in Files.
+    fn wait_for_file(&self, file: &str) -> Result<String, String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let files = self.get("/file")?;
+            if let Some(f) = files.as_array().and_then(|a| a.iter().find(|f| st(f, "name") == file)) {
+                let size = st(f, "size");
+                let size = if size.is_empty() { String::new() } else { format!(", {size} bytes") };
+                return Ok(format!("Saved {file} in the router's Files{size}"));
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(format!("{file} did not appear in Files within a minute"));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
     /// The connection drops while the router reboots, so errors here are expected.
     fn reboot(&self) {
         let _ = self.post("/system/reboot", json!({}));
@@ -982,6 +1036,31 @@ fn one(v: Value) -> Value {
         Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
         other => other,
     }
+}
+
+/// Current UTC time as `YYYYMMDD-HHMM`.
+fn utc_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let t = secs.rem_euclid(86_400);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}", t / 3600, t % 3600 / 60)
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y, m, d)
 }
 
 /// A string property, or "" when absent.
@@ -1043,6 +1122,13 @@ pub fn tls_hint(msg: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_800), (2026, 12, 13));
+    }
 
     #[test]
     fn band_detection() {
