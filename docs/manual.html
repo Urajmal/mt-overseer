@@ -19,7 +19,7 @@
 </style></head><body>
 
 <h1>MT Overseer</h1>
-<p class="sub">User manual · version 0.2.0 · managing MikroTik RouterOS devices for many clients</p>
+<p class="sub">User manual · version 0.3.0 · managing MikroTik RouterOS devices for many clients</p>
 
 <h2>1. What the application does</h2>
 <p>MT Overseer is a single Windows program (<code>mt-overseer.exe</code>) that keeps a list of your clients and their MikroTik routers. From one window you can check that routers answer, read and change WiFi settings, check and install RouterOS and firmware updates, make backups, and open Winbox already logged in. It works with RouterOS v6 and v7.</p>
@@ -29,6 +29,7 @@
 <ul>
  <li>Run <code>mt-overseer.exe</code>. No installer is needed: copy it anywhere and make a shortcut.</li>
  <li>On first start the list is empty. Your data is kept per Windows user (see section 6).</li>
+ <li>The window opens where you left it: size, position and table column widths are remembered.</li>
  <li>The circle in the bottom-left corner shows the app version: <b>green</b> up to date, <b>orange</b> a new version is available, <b>grey</b> not checked or no connection. Click it to open <b>Settings</b>.</li>
 </ul>
 
@@ -59,6 +60,7 @@
  <li><b>🔒 HTTPS</b> / <b>🔒 API-SSL</b>: creates a local CA and certificate on the router, enables the encrypted service (limited to the same addresses as the plain service or Winbox), tests it and switches the device to it. After HTTPS works, plain <code>www</code> is disabled.</li>
  <li><b>Edit</b> / <b>Delete</b> the device entry.</li>
 </ul>
+<p><b>Columns:</b> on Overview and Updates, drag the line between two column headers to make a column wider or narrower. The widths are kept for the next start.</p>
 <h3>WiFi tab</h3>
 <p><b>Read all</b> / <b>Read selected</b> shows SSID, band, frequency, country and state. Tick devices and click <b>Change WiFi…</b> to set SSID, password, country or frequency on all of them at once. Connected WiFi clients drop briefly.</p>
 
@@ -98,6 +100,7 @@
 <h2>7. Log and Settings</h2>
 <ul>
  <li><b>Log</b> (bottom-left, or click any status message): every action and error with date and time; errors in red; use the filter box to search.</li>
+ <li>The window size, position and column widths are kept in <code>%APPDATA%\mt-overseer\data\app.ron</code>. Delete this file to reset the layout.</li>
  <li><b>⚙ Settings</b>: author, license, source code link, app updates (<b>Check now</b>, <b>Download and install</b>, <b>Restart now</b>, <i>Check at start-up</i>), Winbox path and data locations.</li>
 </ul>
 

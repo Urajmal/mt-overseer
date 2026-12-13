@@ -5,7 +5,7 @@
   | |  | | | |   | |_| |\ V /  __/ |  \__ \  __/  __/ |
   |_|  |_| |_|    \___/  \_/ \___|_|  |___/\___|\___|_|
 
-        MikroTik RouterOS manager for many clients  -  v0.2.0
+        MikroTik RouterOS manager for many clients  -  v0.3.0
 ===========================================================================
  Author ......: Urajmal
  Platform ....: Windows 10 / 11 (64-bit), single file mt-overseer.exe
@@ -24,6 +24,9 @@
  Run mt-overseer.exe. No installer; copy it anywhere and make a shortcut.
  Circle bottom-left = app version: green up to date, orange update ready,
  grey not checked. Click it (or the gear button) for Settings.
+ Window size, position and column widths are remembered. Drag the line
+ between column headers (Overview, Updates) to resize a column.
+ Reset layout: delete %APPDATA%\mt-overseer\data\app.ron
 
 [ CLIENTS + DEVICES ]
  - Left panel: type a client name, Enter. "(n)" = number of devices.
