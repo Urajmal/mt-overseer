@@ -1,7 +1,7 @@
 //! The main window: clients on the left, the selected client's devices on the right.
 
 use crate::log::Log;
-use crate::model::{now_secs, Client, Device, Proto, Store, UpdateCache, UpdateCheck};
+use crate::model::{now_secs, BackupRecord, Client, Device, Proto, Store, UpdateCache, UpdateCheck};
 use crate::routeros::{DeviceInfo, Freq, RouterOs, UpdateInfo, WifiChange, WifiIface};
 use crate::secrets;
 use eframe::egui::{self, Align2, Color32, RichText, TextEdit};
@@ -47,6 +47,13 @@ enum ApplyState {
     Failed(String),
 }
 
+/// A finished RSC / BACKUP job.
+struct BackupDone {
+    note: String,
+    /// Local path of a downloaded `.backup` file.
+    downloaded: Option<String>,
+}
+
 /// Results coming back from background worker threads.
 enum Msg {
     Info(Device, Result<DeviceInfo, String>),
@@ -55,7 +62,7 @@ enum Msg {
     Secured(Device, Result<(Device, DeviceInfo, String), String>),
     Updates(Device, Result<UpdateInfo, String>),
     Upgraded(Device, Result<String, String>),
-    BackedUp(Device, Result<String, String>),
+    BackedUp(Device, Result<BackupDone, String>),
 }
 
 struct DeviceEditor {
@@ -215,6 +222,7 @@ pub struct OverseerApp {
     upgrades: HashMap<String, Upgrade>,
     log: Log,
     log_open: bool,
+    log_filter: String,
     /// The status-bar message last written to the log, to log each one once.
     last_logged: Option<String>,
 }
@@ -258,6 +266,7 @@ impl OverseerApp {
             upgrades: HashMap::new(),
             log: Log::load(),
             log_open: false,
+            log_filter: String::new(),
             last_logged: None,
         }
     }
@@ -373,7 +382,15 @@ impl OverseerApp {
             }
             Msg::BackedUp(d, r) => {
                 match r {
-                    Ok(note) => self.notice = Some(format!("{}: {note}.", d.name)),
+                    Ok(done) => {
+                        self.notice = Some(format!("{}: {}.", d.name, done.note));
+                        if let Some(path) = done.downloaded {
+                            self.update_cache.backups.insert(d.id.clone(), BackupRecord { at: now_secs(), path });
+                            if let Err(e) = self.update_cache.save() {
+                                self.error = Some(format!("Could not save backup record: {e}"));
+                            }
+                        }
+                    }
                     Err(e) => self.error = Some(format!("{}: {e}", d.name)),
                 }
                 self.upgrades.remove(&d.id);
@@ -721,7 +738,7 @@ impl OverseerApp {
     fn overview_grid(&self, ui: &mut egui::Ui, client: &Client, cid: &str, actions: &mut Vec<Action>) {
         egui::Grid::new("devices")
             .striped(true)
-            .num_columns(10)
+            .num_columns(11)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
                 self.select_all_checkbox(ui, client, actions);
@@ -779,7 +796,10 @@ impl OverseerApp {
                         }
                     }
                     ui.horizontal(|ui| {
-                        if ui.small_button("Test").clicked() {
+                        if ui.small_button("Connect")
+                            .on_hover_text("Connect to the device and read its identity, version and uptime")
+                            .clicked()
+                        {
                             actions.push(Action::Test(vec![d.clone()]));
                         }
                         if !d.https {
@@ -1410,7 +1430,7 @@ impl OverseerApp {
                         let _ = std::process::Command::new("explorer").arg(dir).spawn();
                     }
                 });
-                ui.weak("Check only reads versions. RSC / BACKUP save a backup on the router and download it to Documents\\MT Overseer Backups. Install / Firmware ask first, then reboot the router.");
+                ui.weak("Check only reads versions. RSC / BACKUP save a backup on the router and, on RouterOS 7.13+, download it to Documents\\MT Overseer Backups. Install / Firmware ask first, then reboot the router.");
                 ui.separator();
 
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -1421,7 +1441,7 @@ impl OverseerApp {
                         .show(ui, |ui| {
                             for h in [
                                 "Client", "Device", "Board", "Channel", "Installed", "Latest", "Firmware",
-                                "Status", "Last checked", "",
+                                "Status", "Last checked", "Backup", "",
                             ] {
                                 ui.strong(h);
                             }
@@ -1509,6 +1529,12 @@ impl OverseerApp {
                                     Some(c) => ui.label(ago(c.checked_at)),
                                     None => ui.weak("never"),
                                 };
+                                match self.update_cache.backups.get(&d.id) {
+                                    Some(b) => ui
+                                        .colored_label(GREEN, format!("✔ {}", ago(b.at)))
+                                        .on_hover_text(format!(".backup downloaded to {}", b.path)),
+                                    None => ui.weak("—").on_hover_text("No .backup downloaded yet"),
+                                };
                                 ui.horizontal(|ui| {
                                     if ui.add_enabled(!busy, egui::Button::new("Check").small()).clicked() {
                                         to_check.push((*d).clone());
@@ -1578,12 +1604,21 @@ impl OverseerApp {
                     let data = ros
                         .download_file(&file, size)
                         .map_err(|e| format!("Saved {file} on the router, but could not download it: {e}"))?;
+                    let Some(data) = data else {
+                        return Ok(BackupDone {
+                            note: format!("Saved {file} on the router (downloading needs RouterOS 7.13+)"),
+                            downloaded: None,
+                        });
+                    };
                     let dir = backups_dir().join(safe_name(&client));
                     let local = dir.join(file.rsplit('/').next().unwrap_or(&file));
                     std::fs::create_dir_all(&dir)
                         .and_then(|_| std::fs::write(&local, &data))
                         .map_err(|e| format!("Saved {file} on the router, but could not write {}: {e}", local.display()))?;
-                    Ok(format!("Saved {file} on the router and in {} ({} bytes)", local.display(), data.len()))
+                    Ok(BackupDone {
+                        note: format!("Saved {file} on the router and in {} ({} bytes)", local.display(), data.len()),
+                        downloaded: binary.then(|| local.display().to_string()),
+                    })
                 },
                 Msg::BackedUp,
             );
@@ -1608,24 +1643,93 @@ impl OverseerApp {
                         ui.ctx().copy_text(all.join("\n"));
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.log_filter)
+                            .hint_text("Filter: device, date, text…")
+                            .desired_width(260.0),
+                    );
+                    if !self.log_filter.is_empty() && ui.small_button("✕").clicked() {
+                        self.log_filter.clear();
+                    }
+                });
                 ui.separator();
-                egui::ScrollArea::both()
+
+                let filter = self.log_filter.to_lowercase();
+                let rows: Vec<&String> = self
+                    .log
+                    .lines
+                    .iter()
+                    .filter(|l| filter.is_empty() || l.to_lowercase().contains(&filter))
+                    .collect();
+                let text_color = ui.visuals().text_color();
+                let error_color = ui.visuals().error_fg_color;
+                log_row(ui, 0, ["Date", "Time", "Message"], ui.visuals().strong_text_color(), true);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &self.log.lines {
-                            let text = RichText::new(line).monospace();
-                            if line.contains("ERROR") {
-                                ui.label(text.color(ui.visuals().error_fg_color));
-                            } else {
-                                ui.label(text);
-                            }
+                    .show_rows(ui, LOG_ROW_H, rows.len(), |ui, range| {
+                        for i in range {
+                            let line = rows[i].as_str();
+                            // "YYYY-MM-DD HH:MM:SS  message"
+                            let (date, time, msg) = match (line.get(..10), line.get(11..19), line.get(19..)) {
+                                (Some(d), Some(t), Some(m)) if line.as_bytes().get(4) == Some(&b'-') => {
+                                    (d, t, m.trim_start())
+                                }
+                                _ => ("", "", line),
+                            };
+                            let (msg, color) = match msg.strip_prefix("ERROR ") {
+                                Some(m) => (m, error_color),
+                                None => (msg, text_color),
+                            };
+                            log_row(ui, i, [date, time, msg], color, false).on_hover_text(msg);
                         }
                     });
             });
         self.log_open = open;
     }
 }
+
+const LOG_ROW_H: f32 = 22.0;
+
+/// One log table row: Date | Time | Message, with grid lines and zebra stripes.
+fn log_row(ui: &mut egui::Ui, i: usize, cells: [&str; 3], color: Color32, header: bool) -> egui::Response {
+    const COLS: [f32; 2] = [96.0, 76.0];
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, LOG_ROW_H), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let v = ui.visuals();
+    if header || i % 2 == 1 {
+        p.rect_filled(rect, 0.0, v.faint_bg_color);
+    }
+    let stroke = v.widgets.noninteractive.bg_stroke;
+    if header {
+        p.hline(rect.x_range(), rect.top() + 0.5, stroke);
+    }
+    p.hline(rect.x_range(), rect.bottom() - 0.5, stroke);
+    p.vline(rect.left() + 0.5, rect.y_range(), stroke);
+    p.vline(rect.right() - 0.5, rect.y_range(), stroke);
+    let font = if header { egui::FontId::proportional(13.0) } else { egui::FontId::monospace(12.0) };
+    let mut x = rect.left();
+    for (k, text) in cells.iter().enumerate() {
+        let cw = if k < 2 { COLS[k] } else { rect.right() - x };
+        let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(cw, LOG_ROW_H));
+        p.with_clip_rect(cell.shrink(2.0)).text(
+            egui::pos2(x + 6.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            *text,
+            font.clone(),
+            color,
+        );
+        x += cw;
+        if k < 2 {
+            p.vline(x - 0.5, rect.y_range(), stroke);
+        }
+    }
+    resp
+}
+
 
 /// Documents\MT Overseer Backups: downloaded router backups, one folder per client.
 fn backups_dir() -> std::path::PathBuf {

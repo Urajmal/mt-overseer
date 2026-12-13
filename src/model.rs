@@ -168,10 +168,20 @@ pub struct UpdateCheck {
     pub result: Result<crate::routeros::UpdateInfo, String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupRecord {
+    /// Unix seconds.
+    pub at: u64,
+    pub path: String,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct UpdateCache {
     #[serde(default)]
     pub devices: std::collections::HashMap<String, UpdateCheck>,
+    /// Last downloaded `.backup` per device id.
+    #[serde(default)]
+    pub backups: std::collections::HashMap<String, BackupRecord>,
 }
 
 impl UpdateCache {

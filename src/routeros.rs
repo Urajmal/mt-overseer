@@ -43,10 +43,6 @@ pub struct RouterOs {
     pass: String,
     /// Long-running command in progress (e.g. signing a certificate): allow more time.
     slow: Cell<bool>,
-    host: String,
-    user: String,
-    /// Connected over TLS (HTTPS or API-SSL).
-    tls: bool,
 }
 
 const SLOW_TIMEOUT: Duration = Duration::from_secs(180);
@@ -77,9 +73,6 @@ impl RouterOs {
             t,
             pass: password,
             slow: Cell::new(false),
-            host: device.host.clone(),
-            user: device.username.clone(),
-            tls: device.https,
         })
     }
 
@@ -1027,24 +1020,18 @@ impl RouterOs {
         }
     }
 
-    /// Downloads a file from the router's Files: `/file/read` (RouterOS 7.13+), else FTP
-    /// when the device is reached without TLS anyway (FTP sends the password in clear text).
-    pub fn download_file(&self, file: &str, size: Option<u64>) -> Result<Vec<u8>, String> {
-        let read_err = match self.read_file(file) {
-            Ok(data) if size.is_none_or(|s| s == data.len() as u64) => return Ok(data),
-            Ok(data) => format!("/file/read gave {} of {} bytes", data.len(), size.unwrap_or(0)),
-            Err(e) => e,
-        };
-        if self.tls {
-            return Err(format!(
-                "{read_err}. Downloading needs RouterOS 7.13+ on encrypted connections (FTP is not used there)"
-            ));
+    /// Downloads a file from the router's Files with `/file/read`. `Ok(None)` when the
+    /// router is older than RouterOS 7.13, which has no way to read files over the API.
+    pub fn download_file(&self, file: &str, size: Option<u64>) -> Result<Option<Vec<u8>>, String> {
+        let resource = one(self.get("/system/resource")?);
+        let version = st(&resource, "version");
+        if version_key(&version).0 < vec![7, 13] {
+            return Ok(None);
         }
-        let data = crate::ftp::download(&self.host, &self.user, &self.pass, file)
-            .map_err(|e| format!("{read_err}; FTP fallback failed: {e}"))?;
+        let data = self.read_file(file)?;
         match size {
-            Some(s) if s != data.len() as u64 => Err(format!("FTP gave {} of {s} bytes", data.len())),
-            _ => Ok(data),
+            Some(s) if s != data.len() as u64 => Err(format!("download gave {} of {s} bytes", data.len())),
+            _ => Ok(Some(data)),
         }
     }
 
