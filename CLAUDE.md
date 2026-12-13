@@ -9,6 +9,7 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
 - Many routers have a **public IP**. Winbox 8291 is allowed only from the user's IP. For the app they use HTTPS (www-ssl) or API-SSL, also limited to that IP.
 - Newer RouterOS 7 renamed the `/ip service` setting `address` to `available-from`; handle both.
 - RouterOS signs a `tls-server` certificate only with a CA: create a local CA first, then sign the server certificate with `ca=`.
+- FTP is disabled on the routers: never rely on it.
 
 ## Architecture (src/)
 - `main.rs`: window setup.
@@ -17,11 +18,11 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
   - REST (`/rest/...`, v7) via reqwest blocking + native-tls (schannel). Self-signed certificates are accepted.
   - Binary API (8728 / API-SSL 8729, v6 + v7) via `api.rs`. GET → `print`, PATCH `menu/*id` → `set`, POST `menu/cmd` → command. `!trap` maps to status 400.
   - `list_optional()` returns `None` when a menu or package doesn't exist.
-  - It contains: `info()`, WiFi (`wifi_interfaces`, `apply_wifi`: both the new `/interface/wifi` and legacy `/interface/wireless` packages, with legacy passkeys in security profiles), `switch_to_secure()` (CA + certificate + www-ssl/api-ssl, then reconnects and verifies), `check_updates()`, `install_update()` (download, polls status until "Downloaded", then reboot; refuses a major version change) and `upgrade_firmware()` (`/system/routerboard/upgrade` + reboot). `reboot()` ignores errors because the connection drops.
-- `api.rs`: RouterOS API protocol (length-prefixed words, login including the pre-6.43 MD5 challenge). Has a fake-router unit test.
-- `model.rs`: `Store` of `Client { devices: Vec<Device> }`, saved as JSON in `%APPDATA%\mt-overseer\clients.json` (atomic write). `Device` has `https` + `api` flags (`Proto`), an optional `port` and a free-text `connection` label. New fields need `#[serde(default)]`.
+  - It contains: `info()`, WiFi (`wifi_interfaces`, `apply_wifi`: both the new `/interface/wifi` and legacy `/interface/wireless` packages, with legacy passkeys in security profiles), `switch_to_secure()` (CA + certificate + www-ssl/api-ssl, then reconnects and verifies), `check_updates()`, `install_update()` (download, polls status until "Downloaded", then reboot; refuses a major version change) and `upgrade_firmware()` (`/system/routerboard/upgrade` + reboot). Backups: `backup_rsc()`, `backup_binary()` (return router file name + size), `download_file()` (`/file/read` in 32 KiB chunks; `Ok(None)` below 7.13). REST chunks are parsed byte-exact by `json_bytes_field()`; the API returns raw bytes in `Reply.data`. `reboot()` ignores errors because the connection drops.
+- `api.rs`: RouterOS API protocol (length-prefixed words, login including the pre-6.43 MD5 challenge). Words are read as bytes; `Reply.data` keeps the raw `=data=` value (binary-safe). Has a fake-router unit test.
+- `model.rs`: `Store` of `Client { devices: Vec<Device> }`, saved as JSON in `%APPDATA%\mt-overseer\clients.json` (atomic write). `Device` has `https` + `api` flags (`Proto`), an optional `port` and a free-text `connection` label. New fields need `#[serde(default)]`. `UpdateCache` (`updates.json`) holds update checks and `backups` (last downloaded `.backup` per device).
 - `secrets.rs`: device passwords in Windows Credential Manager (keyring v3); never in JSON.
-- `log.rs`: persistent activity log (status messages, tests, update checks, WiFi changes).
+- `log.rs`: `Log` (last 1000 lines in `%APPDATA%\mt-overseer\log.txt`, `YYYY-MM-DD HH:MM:SS  message`, errors prefixed `ERROR `; the file is trimmed at 1200 lines).
 
 ## egui 0.38 notes (the API changed recently)
 - `eframe::App::ui(&mut self, ui, frame)` replaces `update`. Panels are `egui::Panel::left/right/top/bottom(...).show(root_ui, ..)`, and side width is set with `default_size`/`size_range`.
@@ -35,9 +36,15 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
 - Commits: author Urajmal with the GitHub noreply email (set in repo config); end messages with the Co-Authored-By line. Push to `origin main` after each finished feature.
 
 ## Status
-Done: clients/devices, connection test, v6 + v7 (REST/API), WiFi tab (read + bulk change), connection label, Overview per-device "Connect" button (Test all / Test selected at the top), Enable HTTPS/API-SSL button, Updates window (check; cache in `updates.json`; per-device Install (download + reboot, same major only) and Firmware (upgrade + reboot) buttons with confirm; RSC (`/export file=`) and BACKUP (`/system/backup/save`) buttons save `identity-YYYYMMDD-HHMM` (PC local time) in the router's Files, under `flash/` when present, then download it to `Documents\MT Overseer Backups\<client>\` via `/file/read` (7.13+ only, size-checked; no FTP); a Backup column shows a green tick for the last downloaded `.backup` (stored in `updates.json`)), Log window (lined Date | Time | Message table with filter; status-bar Log button or click the message; last 1000 lines in `%APPDATA%\mt-overseer\log.txt`).
+Done:
+- Clients/devices, v6 + v7 (REST/API), connection label, Enable HTTPS/API-SSL button.
+- Overview: per-device **Connect** button (reads identity/version/uptime, `Action::Test`); **Test all** / **Test selected** at the top.
+- WiFi tab: read + bulk change.
+- Updates window: check (cache in `updates.json`), per-device **Install** (download + reboot, same major only) and **Firmware** (upgrade + reboot) with confirm (not yet tested on a real router).
+- Backups in the Updates window: **RSC** (`/export file=`) and **BACKUP** (`/system/backup/save`) save `identity-YYYYMMDD-HHMM` (PC local time) in the router's Files (under `flash/` when that folder exists). On RouterOS 7.13+ the file is then downloaded to `Documents\MT Overseer Backups\<client>\` and its size is checked; older routers keep it on the router only (shown as a notice, not an error). **No FTP** (the user has FTP disabled). The **Backup** column shows a green tick + age for the last downloaded `.backup` only (`UpdateCache.backups`). **Backups folder** button opens the folder. Binary `.backup` download over REST is not yet verified on a real router.
+- Log: every status-bar message (logged once via `last_logged`), connection tests, update checks, WiFi changes and secure-access failures. Opened from the status-bar **Log** button or by clicking the message. The window is a lined Date | Time | Message table (painted rows, `show_rows`, errors red, filter box). The last 1000 lines are kept in `%APPDATA%\mt-overseer\log.txt` across restarts.
 
 Next (agreed plan):
 1. ~~**Updates window**~~ (done), checking only: one table of all devices from all clients with installed vs latest RouterOS (`/system/package/update/check-for-updates`, plus a fallback of fetching MikroTik's newest-version files per channel from the PC), RouterBOARD firmware (`/system/routerboard`), status colors, filters, parallel checks (~10 at a time), cached results with "last checked".
-2. **Updating:** ~~update now + firmware upgrade per device~~ (done, buttons in the Updates window; not yet tested on a real router). Still to do: backup before updating, download + scheduled reboot, bulk updates in a safe order. Back up first, update one test device first, update devices behind the WireGuard hub before the hub, never auto-upgrade v6 → v7.
+2. **Updating:** ~~update now + firmware upgrade per device~~ and ~~manual RSC/BACKUP~~ (done). Still to do: automatic backup before updating, download + scheduled reboot, bulk updates in a safe order. Back up first, update one test device first, update devices behind the WireGuard hub before the hub, never auto-upgrade v6 → v7.
 3. Later: NTP client, Cloud (enable + show DDNS name), IP services on/off (Telnet, SSH, …).
