@@ -231,6 +231,19 @@ fn is_open(address: &str) -> bool {
     address.is_empty() || address == "0.0.0.0/0"
 }
 
+/// Newer RouterOS 7 renamed the service's `address` setting to `available-from`.
+fn addr_key(service: &Value) -> &'static str {
+    if service.get("available-from").is_some() {
+        "available-from"
+    } else {
+        "address"
+    }
+}
+
+fn service_addr(service: &Value) -> String {
+    st(service, addr_key(service))
+}
+
 impl RouterOs {
     fn find_cert(&self) -> Result<Option<Value>, String> {
         let certs = self.get("/certificate")?;
@@ -294,22 +307,23 @@ impl RouterOs {
         let mut body = Map::new();
         body.insert("certificate".into(), json!(CERT_NAME));
         body.insert("disabled".into(), json!("false"));
-        let current = st(svc, "address");
+        let key = addr_key(svc);
+        let current = service_addr(svc);
         let note = if !is_open(&current) {
             format!("{target} enabled; access limited to {current}")
         } else {
             let copy = [plain, "winbox"]
                 .iter()
                 .filter_map(|n| find(n))
-                .map(|s| st(s, "address"))
+                .map(service_addr)
                 .find(|a| !is_open(a));
             match copy {
                 Some(a) => {
-                    body.insert("address".into(), json!(a));
+                    body.insert(key.into(), json!(a));
                     format!("{target} enabled; access limited to {a} (copied from {plain}/winbox)")
                 }
                 None => format!(
-                    "⚠ {target} enabled but open to every address. Limit it: /ip service set {target} address=YOUR.IP/32"
+                    "⚠ {target} enabled but open to every address. Limit it: /ip service set {target} {key}=YOUR.IP/32"
                 ),
             }
         };
