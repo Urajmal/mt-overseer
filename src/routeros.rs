@@ -899,6 +899,77 @@ impl RouterOs {
         }
         Ok(u)
     }
+
+    /// Downloads the newest RouterOS of the device's channel and reboots to install it.
+    /// Refuses a major version change (never v6 → v7).
+    pub fn install_update(&self) -> Result<String, String> {
+        let resource = one(self.get("/system/resource")?);
+        let installed = st(&resource, "version").split_whitespace().next().unwrap_or("").to_string();
+
+        self.slow.set(true);
+        let checked = self.post("/system/package/update/check-for-updates", json!({}));
+        self.slow.set(false);
+        checked.map_err(|e| format!("Router could not check for updates: {e}"))?;
+        let pkg = one(self.get("/system/package/update")?);
+        let latest = st(&pkg, "latest-version");
+        if latest.is_empty() {
+            return Err(format!("Router could not check for updates: {}", st(&pkg, "status")));
+        }
+        if version_key(&latest) <= version_key(&installed) {
+            return Err(format!("Already up to date ({installed})"));
+        }
+        if latest.split('.').next() != installed.split('.').next() {
+            return Err(format!("Refusing a major upgrade {installed} → {latest}; do it by hand"));
+        }
+
+        // The download can outlast the request timeout; the router keeps going, so poll.
+        self.slow.set(true);
+        let started = self.post("/system/package/update/download", json!({}));
+        self.slow.set(false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15 * 60);
+        loop {
+            let pkg = one(self.get("/system/package/update")?);
+            let status = st(&pkg, "status");
+            let s = status.to_lowercase();
+            if s.contains("downloaded") {
+                break;
+            }
+            if s.starts_with("error") || (started.is_err() && !s.contains("download")) {
+                let why = started.err().unwrap_or(status);
+                return Err(format!("Download failed: {why}"));
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(format!("Download did not finish in 15 minutes ({status})"));
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        self.reboot();
+        Ok(format!("Downloaded {latest}; rebooting to install ({installed} → {latest})"))
+    }
+
+    /// Upgrades the RouterBOARD firmware to the version of the installed RouterOS and reboots.
+    pub fn upgrade_firmware(&self) -> Result<String, String> {
+        let rb = one(self.get("/system/routerboard")?);
+        if !is_true(&st(&rb, "routerboard")) {
+            return Err("Not a RouterBOARD (no firmware to upgrade)".into());
+        }
+        let current = st(&rb, "current-firmware");
+        let upgrade = st(&rb, "upgrade-firmware");
+        if version_key(&upgrade) <= version_key(&current) {
+            return Err(format!("Firmware is already current ({current})"));
+        }
+        self.slow.set(true);
+        let r = self.post("/system/routerboard/upgrade", json!({}));
+        self.slow.set(false);
+        r.map_err(|e| format!("Firmware upgrade failed: {e}"))?;
+        self.reboot();
+        Ok(format!("Firmware {current} → {upgrade} written; rebooting"))
+    }
+
+    /// The connection drops while the router reboots, so errors here are expected.
+    fn reboot(&self) {
+        let _ = self.post("/system/reboot", json!({}));
+    }
 }
 
 // ---------------------------------------------------------------------------

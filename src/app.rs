@@ -53,6 +53,7 @@ enum Msg {
     WifiApplied(Device, Result<Vec<String>, String>),
     Secured(Device, Result<(Device, DeviceInfo, String), String>),
     Updates(Device, Result<UpdateInfo, String>),
+    Upgraded(Device, Result<String, String>),
 }
 
 struct DeviceEditor {
@@ -155,6 +156,14 @@ enum Confirm {
     DeleteClient(String),
     DeleteDevice { client_id: String, device_id: String },
     Secure(Device),
+    InstallUpdate(Device, String),
+    UpgradeFirmware(Device, String),
+}
+
+/// A RouterOS update or firmware upgrade started from the Updates window.
+enum Upgrade {
+    Running(&'static str),
+    Done(Result<String, String>),
 }
 
 /// Things the UI asked for; applied after drawing to keep borrows simple.
@@ -200,6 +209,7 @@ pub struct OverseerApp {
     update_queue: VecDeque<Device>,
     update_pending: HashSet<String>,
     update_active: usize,
+    upgrades: HashMap<String, Upgrade>,
 }
 
 impl OverseerApp {
@@ -238,6 +248,7 @@ impl OverseerApp {
             update_queue: VecDeque::new(),
             update_pending: HashSet::new(),
             update_active: 0,
+            upgrades: HashMap::new(),
         }
     }
 
@@ -316,6 +327,7 @@ impl OverseerApp {
             Msg::Updates(d, r) => {
                 self.update_active = self.update_active.saturating_sub(1);
                 self.update_pending.remove(&d.id);
+                self.upgrades.remove(&d.id);
                 self.update_cache
                     .devices
                     .insert(d.id, UpdateCheck { checked_at: now_secs(), result: r });
@@ -323,6 +335,13 @@ impl OverseerApp {
                     self.error = Some(format!("Could not save update results: {e}"));
                 }
                 self.pump_updates(ctx);
+            }
+            Msg::Upgraded(d, r) => {
+                match &r {
+                    Ok(note) => self.notice = Some(format!("{}: {note}. Check it again in a few minutes.", d.name)),
+                    Err(e) => self.error = Some(format!("{}: {e}", d.name)),
+                }
+                self.upgrades.insert(d.id, Upgrade::Done(r));
             }
             Msg::WifiApplied(d, r) => {
                 let s = match r {
@@ -483,6 +502,14 @@ impl OverseerApp {
                     .insert(device.id.clone(), Status::Working(format!("Enabling {what}…")));
                 let d = device.clone();
                 self.run(ctx, device, move |ros| ros.switch_to_secure(&d), Msg::Secured);
+            }
+            Confirm::InstallUpdate(device, _) => {
+                self.upgrades.insert(device.id.clone(), Upgrade::Running("Downloading RouterOS…"));
+                self.run(ctx, device, |ros| ros.install_update(), Msg::Upgraded);
+            }
+            Confirm::UpgradeFirmware(device, _) => {
+                self.upgrades.insert(device.id.clone(), Upgrade::Running("Upgrading firmware…"));
+                self.run(ctx, device, |ros| ros.upgrade_firmware(), Msg::Upgraded);
             }
             Confirm::DeleteClient(id) => {
                 if let Some(pos) = self.store.clients.iter().position(|c| c.id == id) {
@@ -1098,8 +1125,25 @@ impl OverseerApp {
                     d.name
                 )
             }
+            Confirm::InstallUpdate(d, what) => format!(
+                "Update RouterOS on \"{}\" ({what})?\n\n\
+                 The router downloads the update and REBOOTS to install it.\n\
+                 It will be offline for a few minutes. Make a backup first.",
+                d.name
+            ),
+            Confirm::UpgradeFirmware(d, what) => format!(
+                "Upgrade RouterBOARD firmware on \"{}\" ({what})?\n\n\
+                 The router writes the new firmware and REBOOTS.\n\
+                 It will be offline for a minute or two.",
+                d.name
+            ),
         };
-        let ok_label = if matches!(c, Confirm::Secure(_)) { "Enable" } else { "Delete" };
+        let ok_label = match c {
+            Confirm::Secure(_) => "Enable",
+            Confirm::InstallUpdate(..) => "Install and reboot",
+            Confirm::UpgradeFirmware(..) => "Upgrade and reboot",
+            _ => "Delete",
+        };
         let mut yes = false;
         let mut no = false;
         egui::Window::new("Confirm")
@@ -1231,6 +1275,7 @@ impl OverseerApp {
         }
         let mut open = true;
         let mut to_check: Vec<Device> = Vec::new();
+        let mut ask: Option<Confirm> = None;
         let total: usize = self.store.clients.iter().map(|c| c.devices.len()).sum();
         let warn = ctx.global_style().visuals.warn_fg_color;
 
@@ -1298,7 +1343,7 @@ impl OverseerApp {
                         ui.label(format!("Checking {} device(s)…", self.update_pending.len()));
                     }
                 });
-                ui.weak("Only checks: nothing is downloaded, installed or rebooted.");
+                ui.weak("Check only reads versions. Install / Firmware ask first, then reboot the router.");
                 ui.separator();
 
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -1319,6 +1364,8 @@ impl OverseerApp {
                                 ui.label(*client);
                                 ui.label(&d.name).on_hover_text(d.display_addr());
                                 let pending = self.update_pending.contains(&d.id);
+                                let upgrade = self.upgrades.get(&d.id);
+                                let busy = pending || matches!(upgrade, Some(Upgrade::Running(_)));
                                 match check.map(|c| &c.result) {
                                     Some(Ok(u)) => {
                                         ui.label(&u.board);
@@ -1348,6 +1395,8 @@ impl OverseerApp {
                                         }
                                         if pending {
                                             checking(ui);
+                                        } else if let Some(up) = upgrade {
+                                            upgrade_label(ui, up);
                                         } else {
                                             let mut parts = Vec::new();
                                             if u.update_available() {
@@ -1393,9 +1442,34 @@ impl OverseerApp {
                                     Some(c) => ui.label(ago(c.checked_at)),
                                     None => ui.weak("never"),
                                 };
-                                if ui.add_enabled(!pending, egui::Button::new("Check").small()).clicked() {
-                                    to_check.push((*d).clone());
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(!busy, egui::Button::new("Check").small()).clicked() {
+                                        to_check.push((*d).clone());
+                                    }
+                                    let Some(Ok(u)) = check.map(|c| &c.result) else { return };
+                                    if let Some(l) = u.latest.as_ref().filter(|_| u.update_available()) {
+                                        let same_major = l.split('.').next() == u.installed.split('.').next();
+                                        let what = format!("{} → {l}", u.installed);
+                                        let b = ui
+                                            .add_enabled(!busy && same_major, egui::Button::new("Install").small())
+                                            .on_hover_text(format!("Download and install RouterOS {what}, then reboot"))
+                                            .on_disabled_hover_text("A major upgrade (v6 → v7) is not done from here");
+                                        if b.clicked() {
+                                            ask = Some(Confirm::InstallUpdate((*d).clone(), what));
+                                        }
+                                    }
+                                    if let (Some(c), Some(up)) = (&u.fw_current, &u.fw_upgrade) {
+                                        if u.firmware_pending() {
+                                            let what = format!("{c} → {up}");
+                                            let b = ui
+                                                .add_enabled(!busy, egui::Button::new("Firmware").small())
+                                                .on_hover_text(format!("Upgrade firmware {what}, then reboot"));
+                                            if b.clicked() {
+                                                ask = Some(Confirm::UpgradeFirmware((*d).clone(), what));
+                                            }
+                                        }
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
@@ -1406,6 +1480,9 @@ impl OverseerApp {
             });
 
         self.updates_open = open;
+        if ask.is_some() {
+            self.confirm = ask;
+        }
         if !to_check.is_empty() {
             self.check_updates(ctx, to_check);
         }
@@ -1417,4 +1494,19 @@ fn checking(ui: &mut egui::Ui) {
         ui.spinner();
         ui.label("Checking");
     });
+}
+
+fn upgrade_label(ui: &mut egui::Ui, up: &Upgrade) {
+    match up {
+        Upgrade::Running(what) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(*what);
+            });
+        }
+        Upgrade::Done(Ok(note)) => {
+            ui.colored_label(GREEN, "↻ Rebooting").on_hover_text(note);
+        }
+        Upgrade::Done(Err(e)) => error_label(ui, e),
+    }
 }

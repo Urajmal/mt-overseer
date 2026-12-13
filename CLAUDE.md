@@ -34,7 +34,7 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
 - Commits: author Urajmal with the GitHub noreply email (set in repo config); end messages with the Co-Authored-By line. Push to `origin main` after each finished feature.
 
 ## Status
-Done: clients/devices, connection test, v6 + v7 (REST/API), WiFi tab (read + bulk change), connection label, Enable HTTPS/API-SSL button, Updates window (check only; cache in `updates.json`).
+Done: clients/devices, connection test, v6 + v7 (REST/API), WiFi tab (read + bulk change), connection label, Enable HTTPS/API-SSL button, Updates window (check; cache in `updates.json`; per-device Install (download + reboot, same major only) and Firmware (upgrade + reboot) buttons with confirm).
 
 Next (agreed plan):
 1. ~~**Updates window**~~ (done), checking only: one table of all devices from all clients with installed vs latest RouterOS (`/system/package/update/check-for-updates`, plus a fallback of fetching MikroTik's newest-version files per channel from the PC), RouterBOARD firmware (`/system/routerboard`), status colors, filters, parallel checks (~10 at a time), cached results with "last checked".
