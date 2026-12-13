@@ -11,7 +11,7 @@ use std::time::Duration;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "Urajmal/mt-overseer";
 pub const AUTHOR: &str = "Urajmal";
-pub const LICENSE: &str = "Proprietary, all rights reserved (not open-source yet)";
+pub const LICENSE: &str = "MIT (open-source, free to use and modify)";
 const ASSET: &str = "mt-overseer.exe";
 
 #[derive(Clone, Debug)]

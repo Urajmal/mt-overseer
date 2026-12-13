@@ -1,7 +1,7 @@
 # MT Overseer: project notes for Claude
 
 A Windows desktop app (Rust + egui/eframe 0.38) for managing MikroTik RouterOS devices for many clients.
-Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a limited token budget, so keep replies short and do one feature per session.
+Repo: github.com/Urajmal/mt-overseer (**public**, MIT license in `LICENSE`), branch `main`. Never commit real router IPs, client names or credentials. The user has a limited token budget, so keep replies short and do one feature per session.
 
 ## Owner's setup
 - Mixed **RouterOS v6 and v7**.

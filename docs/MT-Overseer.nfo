@@ -10,7 +10,7 @@
  Author ......: Urajmal
  Platform ....: Windows 10 / 11 (64-bit), single file mt-overseer.exe
  Routers .....: RouterOS v6 and v7 (REST, API, API-SSL)
- License .....: Proprietary, all rights reserved
+ License .....: MIT (open-source)
  Source ......: github.com/Urajmal/mt-overseer
 ===========================================================================
 

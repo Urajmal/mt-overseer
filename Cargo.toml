@@ -3,6 +3,7 @@ name = "mt-overseer"
 version = "0.2.0"
 edition = "2021"
 description = "Manage MikroTik RouterOS devices for multiple clients"
+license = "MIT"
 publish = false
 
 [dependencies]

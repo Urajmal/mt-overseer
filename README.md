@@ -41,3 +41,11 @@ cargo build --release  # target\release\mt-overseer.exe
 ```
 
 Client and device data is stored in `%APPDATA%\mt-overseer\clients.json`.
+
+## Download and manual
+
+Get `mt-overseer.exe` from [Releases](https://github.com/Urajmal/mt-overseer/releases). The app checks for new releases itself (Settings). User manual: [docs/MT-Overseer-Manual.pdf](docs/MT-Overseer-Manual.pdf).
+
+## License
+
+[MIT](LICENSE) (c) 2026 Urajmal
