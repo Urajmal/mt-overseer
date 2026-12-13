@@ -1037,7 +1037,7 @@ impl OverseerApp {
                 let (service, plain) = if d.api { ("api-ssl", "api") } else { ("www-ssl", "www") };
                 format!(
                     "On \"{}\" the app will:\n\
-                     1. create a self-signed certificate \"mt-overseer-https\" (once),\n\
+                     1. create a local CA \"mt-overseer-ca\" and a certificate \"mt-overseer-https\" (once),\n\
                      2. enable {service} with it, limited to the same addresses as {plain} or Winbox,\n\
                      3. connect over {service} and switch this device to it.\n\n\
                      {plain} stays enabled: turn it off yourself once {service} works.\n\

@@ -244,60 +244,72 @@ fn service_addr(service: &Value) -> String {
     st(service, addr_key(service))
 }
 
+const CA_NAME: &str = "mt-overseer-ca";
+
 impl RouterOs {
-    fn find_cert(&self) -> Result<Option<Value>, String> {
+    fn find_cert(&self, name: &str) -> Result<Option<Value>, String> {
         let certs = self.get("/certificate")?;
         Ok(certs
             .as_array()
-            .and_then(|a| a.iter().find(|c| st(c, "name") == CERT_NAME).cloned()))
+            .and_then(|a| a.iter().find(|c| st(c, "name") == name).cloned()))
     }
 
-    /// Creates and signs a self-signed certificate (once), then enables `www-ssl`
+    /// Adds certificate `name` if missing and signs it (with `ca`, or self-signed when `None`).
+    /// Does nothing when it is already signed.
+    fn ensure_cert(&self, name: &str, common_name: &str, key_usage: &str, ca: Option<&str>) -> Result<(), String> {
+        let cert = self.find_cert(name)?;
+        if cert.as_ref().is_some_and(is_signed) {
+            return Ok(());
+        }
+        if cert.is_none() {
+            self.post(
+                "/certificate/add",
+                json!({ "name": name, "common-name": common_name,
+                        "days-valid": "3650", "key-usage": key_usage }),
+            )?;
+        }
+        let sign = |arg: &str| {
+            let mut body = Map::new();
+            body.insert(arg.into(), json!(name));
+            if let Some(ca) = ca {
+                body.insert("ca".into(), json!(ca));
+            }
+            self.post("/certificate/sign", Value::Object(body))
+        };
+        self.slow.set(true);
+        // The argument is called `number` on some versions and `numbers` on others.
+        let result = sign("number").or_else(|e| if e.contains("imed out") { Err(e) } else { sign("numbers") });
+        self.slow.set(false);
+        if let Err(e) = result {
+            return Err(if e.contains("imed out") {
+                "The router is still signing the certificate (slow device). Wait a minute, then click the button again.".into()
+            } else {
+                format!("Signing certificate '{name}' failed: {e}")
+            });
+        }
+        for _ in 0..15 {
+            if self.find_cert(name)?.as_ref().is_some_and(is_signed) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        Err(format!("Certificate '{name}' is not signed yet. Wait a minute, then click the button again."))
+    }
+
+    /// Creates a local CA and a server certificate signed by it (once), then enables `www-ssl`
     /// (REST devices) or `api-ssl` (API devices) with it. Access is limited to the same
     /// addresses as the plain service or Winbox. Returns a note and the secure port.
     fn enable_secure_service(&self, api_device: bool, common_name: &str) -> Result<(String, u16), String> {
         let (target, plain) = if api_device { ("api-ssl", "api") } else { ("www-ssl", "www") };
 
-        let cert = self.find_cert()?;
-        if cert.is_none() {
-            self.post(
-                "/certificate/add",
-                json!({ "name": CERT_NAME, "common-name": common_name,
-                        "days-valid": "3650", "key-usage": "tls-server" }),
-            )?;
-        }
-        if !cert.as_ref().is_some_and(is_signed) {
-            self.slow.set(true);
-            // The argument is called `number` on some versions and `numbers` on others.
-            let result = self
-                .post("/certificate/sign", json!({ "number": CERT_NAME }))
-                .or_else(|e| {
-                    if e.contains("imed out") {
-                        Err(e)
-                    } else {
-                        self.post("/certificate/sign", json!({ "numbers": CERT_NAME }))
-                    }
-                });
-            self.slow.set(false);
-            if let Err(e) = result {
-                return Err(if e.contains("imed out") {
-                    "The router is still signing the certificate (slow device). Wait a minute, then click the button again.".into()
-                } else {
-                    format!("Signing the certificate failed: {e}")
-                });
-            }
-            let mut signed = false;
-            for _ in 0..10 {
-                if self.find_cert()?.as_ref().is_some_and(is_signed) {
-                    signed = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(2));
-            }
-            if !signed {
-                return Err("The certificate is not signed yet. Wait a minute, then click the button again.".into());
-            }
-        }
+        // RouterOS only signs a tls-server certificate with a CA, so create our own CA first.
+        self.ensure_cert(CA_NAME, CA_NAME, "key-cert-sign,crl-sign", None)?;
+        self.ensure_cert(
+            CERT_NAME,
+            common_name,
+            "digital-signature,key-encipherment,tls-server",
+            Some(CA_NAME),
+        )?;
 
         let services = self.get("/ip/service")?;
         let services = services.as_array().cloned().unwrap_or_default();
