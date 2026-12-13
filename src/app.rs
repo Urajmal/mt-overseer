@@ -189,6 +189,8 @@ enum Action {
     SetSelected(Vec<String>, bool),
     OpenUpdates,
     OpenLog,
+    Winbox(Device),
+    SetWinboxPath,
     DismissError,
 }
 
@@ -225,6 +227,8 @@ pub struct OverseerApp {
     log_filter: String,
     /// The status-bar message last written to the log, to log each one once.
     last_logged: Option<String>,
+    /// Open "Winbox path" dialog with the text being edited.
+    winbox_dialog: Option<String>,
 }
 
 impl OverseerApp {
@@ -268,6 +272,7 @@ impl OverseerApp {
             log_open: false,
             log_filter: String::new(),
             last_logged: None,
+            winbox_dialog: None,
         }
     }
 
@@ -544,10 +549,84 @@ impl OverseerApp {
             }
             Action::OpenUpdates => self.updates_open = true,
             Action::OpenLog => self.log_open = true,
+            Action::Winbox(d) => self.open_winbox(&d),
+            Action::SetWinboxPath => {
+                let p = if self.store.winbox_path.is_empty() {
+                    find_winbox().map(|p| p.display().to_string()).unwrap_or_default()
+                } else {
+                    self.store.winbox_path.clone()
+                };
+                self.winbox_dialog = Some(p);
+            }
             Action::DismissError => {
                 self.error = None;
                 self.notice = None;
             }
+        }
+    }
+
+    /// Start Winbox with address, user and password so it logs in straight away
+    /// (port 8291, Winbox's default).
+    fn open_winbox(&mut self, d: &Device) {
+        let saved = std::path::PathBuf::from(&self.store.winbox_path);
+        let exe = if !self.store.winbox_path.is_empty() && saved.is_file() {
+            saved
+        } else if let Some(found) = find_winbox() {
+            self.store.winbox_path = found.display().to_string();
+            self.save();
+            found
+        } else {
+            self.error = Some("Winbox not found. Set its path (right-click \"Connect w/ Winbox\").".into());
+            self.winbox_dialog = Some(String::new());
+            return;
+        };
+        let password = match secrets::get_password(&d.id) {
+            Ok(p) => p.unwrap_or_default(),
+            Err(e) => {
+                self.error = Some(format!("{}: cannot read the password: {e}", d.name));
+                return;
+            }
+        };
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg(d.host.trim()).arg(&d.username).arg(&password);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                self.error = None;
+                self.notice = Some(format!("{}: Winbox started ({}:8291)", d.name, d.host.trim()));
+            }
+            Err(e) => self.error = Some(format!("Cannot start Winbox ({}): {e}", exe.display())),
+        }
+    }
+
+    fn winbox_path_window(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.winbox_dialog.as_mut() else { return };
+        let mut open = true;
+        let (mut save, mut cancel) = (false, false);
+        egui::Window::new("Winbox path")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Full path to winbox.exe (Winbox 3) or WinBox.exe (Winbox 4):");
+                ui.add(TextEdit::singleline(path).desired_width(420.0));
+                let p = path.trim().trim_matches('"');
+                if !p.is_empty() && !std::path::Path::new(p).is_file() {
+                    ui.colored_label(ui.visuals().error_fg_color, "File not found");
+                }
+                ui.horizontal(|ui| {
+                    save = ui.button("Save").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if save {
+            self.store.winbox_path = path.trim().trim_matches('"').to_string();
+            self.save();
+            self.winbox_dialog = None;
+        } else if cancel || !open {
+            self.winbox_dialog = None;
         }
     }
 
@@ -631,7 +710,7 @@ impl OverseerApp {
                 }
                 for c in &self.store.clients {
                     let selected = self.selected_client.as_deref() == Some(c.id.as_str());
-                    let resp = ui.selectable_label(selected, format!("{}   ({})", c.name, c.devices.len()));
+                    let resp = client_row(ui, selected, &c.name, c.devices.len());
                     if resp.clicked() {
                         actions.push(Action::SelectClient(c.id.clone()));
                     }
@@ -714,9 +793,23 @@ impl OverseerApp {
             return;
         }
 
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| match self.tab {
-            Tab::Overview => self.overview_grid(ui, client, &cid, actions),
-            Tab::Wifi => self.wifi_grid(ui, client, actions),
+        // Tinted tab background; the device rows sit on the normal panel color so
+        // their light/dark stripes stay distinct from it.
+        let tint = if ui.visuals().dark_mode {
+            egui::Color32::from_rgb(30, 38, 50)
+        } else {
+            egui::Color32::from_rgb(222, 232, 245)
+        };
+        let rows_bg = ui.visuals().panel_fill;
+        egui::Frame::new().fill(tint).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::new().fill(rows_bg).inner_margin(4.0).corner_radius(3.0).show(ui, |ui| {
+                    match self.tab {
+                        Tab::Overview => self.overview_grid(ui, client, &cid, actions),
+                        Tab::Wifi => self.wifi_grid(ui, client, actions),
+                    }
+                });
+            });
         });
     }
 
@@ -802,6 +895,18 @@ impl OverseerApp {
                         {
                             actions.push(Action::Test(vec![d.clone()]));
                         }
+                        let wb = ui
+                            .small_button("Connect w/ Winbox")
+                            .on_hover_text("Open Winbox and log in to this device on port 8291.\nRight-click to set the Winbox path.");
+                        if wb.clicked() {
+                            actions.push(Action::Winbox(d.clone()));
+                        }
+                        wb.context_menu(|ui| {
+                            if ui.button("Set Winbox path…").clicked() {
+                                actions.push(Action::SetWinboxPath);
+                                ui.close();
+                            }
+                        });
                         if !d.https {
                             let (label, tip) = if d.api {
                                 ("🔒 API-SSL", "Create a certificate on the router, enable api-ssl and switch this device to it")
@@ -1302,7 +1407,74 @@ impl eframe::App for OverseerApp {
         self.updates_window(ctx);
         self.log_window(ctx);
         self.confirm_window(ctx);
+        self.winbox_path_window(ctx);
     }
+}
+
+/// A full-width selectable client row: name on the left, "(n)" device count at the right edge.
+fn client_row(ui: &mut egui::Ui, selected: bool, name: &str, count: usize) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let vis = ui.style().interact_selectable(&resp, selected);
+        if selected || resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(rect, vis.corner_radius, vis.weak_bg_fill);
+        }
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let pad = ui.spacing().button_padding.x;
+        let count_g = ui.painter().layout_no_wrap(format!("({count})"), font.clone(), ui.visuals().weak_text_color());
+        let count_pos = egui::pos2(rect.right() - pad - count_g.size().x, rect.center().y - count_g.size().y / 2.0);
+        ui.painter().galley(count_pos, count_g, ui.visuals().weak_text_color());
+        let name_clip = egui::Rect::from_min_max(rect.min, egui::pos2(count_pos.x - 6.0, rect.max.y));
+        ui.painter().with_clip_rect(name_clip.intersect(ui.clip_rect())).text(
+            egui::pos2(rect.left() + pad, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font,
+            vis.text_color(),
+        );
+    }
+    resp
+}
+
+/// Look for Winbox in the usual places, preferring Winbox 4 (`WinBox.exe`).
+fn find_winbox() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Ok(v) = std::env::var(var) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home);
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &std::path::Path, depth: u32, found: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() && depth > 0 {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                // Skip big trees that never hold Winbox.
+                if name.starts_with('.') || ["appdata", "windows", "node_modules", "microsoft"].contains(&name.as_str()) {
+                    continue;
+                }
+                walk(&p, depth - 1, found);
+            } else if ft.is_file() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if name == "winbox.exe" || name == "winbox64.exe" {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    for r in &roots {
+        walk(r, 3, &mut found);
+    }
+    found.sort_by_key(|p| p.file_name().map(|n| n != "WinBox.exe").unwrap_or(true));
+    found.into_iter().next()
 }
 
 // ---------------------------------------------------------------------------

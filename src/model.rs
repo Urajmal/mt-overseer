@@ -127,6 +127,9 @@ impl Client {
 pub struct Store {
     #[serde(default)]
     pub clients: Vec<Client>,
+    /// Full path to winbox.exe / WinBox.exe; empty = find it automatically.
+    #[serde(default)]
+    pub winbox_path: String,
 }
 
 impl Store {
