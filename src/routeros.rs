@@ -43,6 +43,10 @@ pub struct RouterOs {
     pass: String,
     /// Long-running command in progress (e.g. signing a certificate): allow more time.
     slow: Cell<bool>,
+    host: String,
+    user: String,
+    /// Connected over TLS (HTTPS or API-SSL).
+    tls: bool,
 }
 
 const SLOW_TIMEOUT: Duration = Duration::from_secs(180);
@@ -73,6 +77,9 @@ impl RouterOs {
             t,
             pass: password,
             slow: Cell::new(false),
+            host: device.host.clone(),
+            user: device.username.clone(),
+            tls: device.https,
         })
     }
 
@@ -967,7 +974,8 @@ impl RouterOs {
     }
 
     /// `/export file=...`: saves a text configuration export (.rsc) in the router's Files.
-    pub fn backup_rsc(&self) -> Result<String, String> {
+    /// Returns the file name on the router and its size.
+    pub fn backup_rsc(&self) -> Result<(String, Option<u64>), String> {
         let name = self.backup_name()?;
         self.slow.set(true);
         let r = self.post("/export", json!({ "file": name }));
@@ -977,7 +985,7 @@ impl RouterOs {
     }
 
     /// `/system/backup/save name=...`: saves a binary backup (.backup) in the router's Files.
-    pub fn backup_binary(&self) -> Result<String, String> {
+    pub fn backup_binary(&self) -> Result<(String, Option<u64>), String> {
         let name = self.backup_name()?;
         self.slow.set(true);
         let r = self.post("/system/backup/save", json!({ "name": name }));
@@ -986,8 +994,8 @@ impl RouterOs {
         self.wait_for_file(&format!("{name}.backup"))
     }
 
-    /// `<flash/>identity-YYYYMMDD-HHMM` (UTC). Devices with a `flash` folder keep the root
-    /// in RAM, so the file goes into `flash/` there to survive a reboot.
+    /// `<flash/>identity-YYYYMMDD-HHMM` (PC local time). Devices with a `flash` folder keep
+    /// the root in RAM, so the file goes into `flash/` there to survive a reboot.
     fn backup_name(&self) -> Result<String, String> {
         let id = one(self.get("/system/identity")?);
         let ident: String = st(&id, "name")
@@ -1000,23 +1008,92 @@ impl RouterOs {
             a.iter().any(|f| st(f, "name") == "flash" && st(f, "type").contains("directory"))
         });
         let prefix = if has_flash { "flash/" } else { "" };
-        Ok(format!("{prefix}{ident}-{}", utc_stamp()))
+        Ok(format!("{prefix}{ident}-{}", chrono::Local::now().format("%Y%m%d-%H%M")))
     }
 
     /// The router writes the file in the background; wait until it shows up in Files.
-    fn wait_for_file(&self, file: &str) -> Result<String, String> {
+    fn wait_for_file(&self, file: &str) -> Result<(String, Option<u64>), String> {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let files = self.get("/file")?;
             if let Some(f) = files.as_array().and_then(|a| a.iter().find(|f| st(f, "name") == file)) {
-                let size = st(f, "size");
-                let size = if size.is_empty() { String::new() } else { format!(", {size} bytes") };
-                return Ok(format!("Saved {file} in the router's Files{size}"));
+                let size = st(f, "size").replace(' ', "").parse().ok();
+                return Ok((file.to_string(), size));
             }
             if std::time::Instant::now() > deadline {
                 return Err(format!("{file} did not appear in Files within a minute"));
             }
             std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// Downloads a file from the router's Files: `/file/read` (RouterOS 7.13+), else FTP
+    /// when the device is reached without TLS anyway (FTP sends the password in clear text).
+    pub fn download_file(&self, file: &str, size: Option<u64>) -> Result<Vec<u8>, String> {
+        let read_err = match self.read_file(file) {
+            Ok(data) if size.is_none_or(|s| s == data.len() as u64) => return Ok(data),
+            Ok(data) => format!("/file/read gave {} of {} bytes", data.len(), size.unwrap_or(0)),
+            Err(e) => e,
+        };
+        if self.tls {
+            return Err(format!(
+                "{read_err}. Downloading needs RouterOS 7.13+ on encrypted connections (FTP is not used there)"
+            ));
+        }
+        let data = crate::ftp::download(&self.host, &self.user, &self.pass, file)
+            .map_err(|e| format!("{read_err}; FTP fallback failed: {e}"))?;
+        match size {
+            Some(s) if s != data.len() as u64 => Err(format!("FTP gave {} of {s} bytes", data.len())),
+            _ => Ok(data),
+        }
+    }
+
+    fn read_file(&self, file: &str) -> Result<Vec<u8>, String> {
+        const CHUNK: usize = 32_768;
+        let mut out = Vec::new();
+        loop {
+            let chunk = self.read_chunk(file, out.len(), CHUNK)?;
+            let n = chunk.len();
+            out.extend_from_slice(&chunk);
+            if n < CHUNK {
+                return Ok(out);
+            }
+            if out.len() > 256 * 1024 * 1024 {
+                return Err("File is too large".into());
+            }
+        }
+    }
+
+    fn read_chunk(&self, file: &str, offset: usize, size: usize) -> Result<Vec<u8>, String> {
+        let attrs = [
+            ("file".to_string(), file.to_string()),
+            ("offset".to_string(), offset.to_string()),
+            ("chunk-size".to_string(), size.to_string()),
+        ];
+        match &self.t {
+            Transport::Api(conn) => {
+                let mut conn = conn.borrow_mut();
+                conn.set_timeout(api::TIMEOUT);
+                match conn.run("/file/read", &attrs) {
+                    Ok(r) => Ok(r.data.unwrap_or_default()),
+                    Err(e) => Err(format!("/file/read: {e}")),
+                }
+            }
+            Transport::Rest { http, base, user } => {
+                let body: Map<String, Value> = attrs.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+                let resp = http
+                    .post(format!("{base}/rest/file/read"))
+                    .basic_auth(user, Some(&self.pass))
+                    .json(&body)
+                    .send()
+                    .map_err(describe)?;
+                let status = resp.status();
+                let bytes = resp.bytes().map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    return Err(format!("/file/read: HTTP {}: {}", status.as_u16(), String::from_utf8_lossy(&bytes)));
+                }
+                Ok(json_bytes_field(&bytes, "data").unwrap_or_default())
+            }
         }
     }
 
@@ -1038,29 +1115,45 @@ fn one(v: Value) -> Value {
     }
 }
 
-/// Current UTC time as `YYYYMMDD-HHMM`.
-fn utc_stamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
-    let t = secs.rem_euclid(86_400);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}", t / 3600, t % 3600 / 60)
-}
-
-/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    (y, m, d)
+/// Byte-exact value of a string field in a JSON reply. `/file/read` data may be binary:
+/// raw bytes are kept as they are and `\u00XX` escapes become single bytes.
+fn json_bytes_field(json: &[u8], key: &str) -> Option<Vec<u8>> {
+    let pat = format!("\"{key}\":\"");
+    let start = json.windows(pat.len()).position(|w| w == pat.as_bytes())? + pat.len();
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < json.len() {
+        match json[i] {
+            b'"' => return Some(out),
+            b'\\' => {
+                let e = *json.get(i + 1)?;
+                i += 2;
+                match e {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'u' => {
+                        let hex = std::str::from_utf8(json.get(i..i + 4)?).ok()?;
+                        let cp = u32::from_str_radix(hex, 16).ok()?;
+                        i += 4;
+                        if cp < 0x100 {
+                            out.push(cp as u8);
+                        } else {
+                            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                            out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
+                    }
+                    other => out.push(other),
+                }
+                continue;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    None
 }
 
 /// A string property, or "" when absent.
@@ -1124,10 +1217,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn civil_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
-        assert_eq!(civil_from_days(20_800), (2026, 12, 13));
+    fn json_bytes() {
+        let mut j = br#"[{"data":"a\"b\u0000\u00ff\n"#.to_vec();
+        j.extend_from_slice(b"\xff\\u0161\"}]");
+        assert_eq!(json_bytes_field(&j, "data").unwrap(), b"a\"b\x00\xff\n\xff\xc5\xa1");
+        assert_eq!(json_bytes_field(b"{}", "data"), None);
     }
 
     #[test]

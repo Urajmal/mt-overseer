@@ -6,6 +6,7 @@ description = "Manage MikroTik RouterOS devices for multiple clients"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "7.0.0"
 eframe = "0.38.0"
 keyring = { version = "3", features = ["windows-native"] }

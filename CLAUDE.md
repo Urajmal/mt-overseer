@@ -21,6 +21,8 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
 - `api.rs`: RouterOS API protocol (length-prefixed words, login including the pre-6.43 MD5 challenge). Has a fake-router unit test.
 - `model.rs`: `Store` of `Client { devices: Vec<Device> }`, saved as JSON in `%APPDATA%\mt-overseer\clients.json` (atomic write). `Device` has `https` + `api` flags (`Proto`), an optional `port` and a free-text `connection` label. New fields need `#[serde(default)]`.
 - `secrets.rs`: device passwords in Windows Credential Manager (keyring v3); never in JSON.
+- `ftp.rs`: minimal passive FTP download (backup fallback for routers without `/file/read`).
+- `log.rs`: persistent activity log (status messages, tests, update checks, WiFi changes).
 
 ## egui 0.38 notes (the API changed recently)
 - `eframe::App::ui(&mut self, ui, frame)` replaces `update`. Panels are `egui::Panel::left/right/top/bottom(...).show(root_ui, ..)`, and side width is set with `default_size`/`size_range`.
@@ -34,7 +36,7 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
 - Commits: author Urajmal with the GitHub noreply email (set in repo config); end messages with the Co-Authored-By line. Push to `origin main` after each finished feature.
 
 ## Status
-Done: clients/devices, connection test, v6 + v7 (REST/API), WiFi tab (read + bulk change), connection label, Enable HTTPS/API-SSL button, Updates window (check; cache in `updates.json`; per-device Install (download + reboot, same major only) and Firmware (upgrade + reboot) buttons with confirm; RSC (`/export file=`) and BACKUP (`/system/backup/save`) buttons save `identity-YYYYMMDD-HHMM` (UTC) in the router's Files, under `flash/` when present; not downloaded to the PC).
+Done: clients/devices, connection test, v6 + v7 (REST/API), WiFi tab (read + bulk change), connection label, Enable HTTPS/API-SSL button, Updates window (check; cache in `updates.json`; per-device Install (download + reboot, same major only) and Firmware (upgrade + reboot) buttons with confirm; RSC (`/export file=`) and BACKUP (`/system/backup/save`) buttons save `identity-YYYYMMDD-HHMM` (PC local time) in the router's Files, under `flash/` when present, then download it to `Documents\MT Overseer Backups\<client>\` via `/file/read` (7.13+, size-checked) or FTP fallback on non-TLS devices only), Log window (status-bar Log button or click the message; last 1000 lines in `%APPDATA%\mt-overseer\log.txt`).
 
 Next (agreed plan):
 1. ~~**Updates window**~~ (done), checking only: one table of all devices from all clients with installed vs latest RouterOS (`/system/package/update/check-for-updates`, plus a fallback of fetching MikroTik's newest-version files per channel from the PC), RouterBOARD firmware (`/system/routerboard`), status colors, filters, parallel checks (~10 at a time), cached results with "last checked".

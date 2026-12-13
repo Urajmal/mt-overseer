@@ -76,6 +76,8 @@ pub struct Reply {
     pub items: Vec<Attrs>,
     /// Attributes of the final `!done` sentence (e.g. `ret`).
     pub done: Attrs,
+    /// Raw bytes of the first `=data=` attribute (`/file/read`), which may be binary.
+    pub data: Option<Vec<u8>>,
 }
 
 pub struct ApiConn {
@@ -146,8 +148,13 @@ impl ApiConn {
 
         let mut items = Vec::new();
         let mut trap = None;
+        let mut data = None;
         loop {
-            let sentence = self.read_sentence()?;
+            let raw = self.read_sentence()?;
+            if data.is_none() {
+                data = raw.iter().find_map(|w| w.strip_prefix(b"=data=".as_slice()).map(<[u8]>::to_vec));
+            }
+            let sentence: Vec<String> = raw.iter().map(|w| String::from_utf8_lossy(w).into_owned()).collect();
             let Some(kind) = sentence.first() else { continue };
             let attrs = parse_attrs(&sentence[1..]);
             match kind.as_str() {
@@ -157,7 +164,7 @@ impl ApiConn {
                 "!done" => {
                     return match trap {
                         Some(m) => Err(ApiErr::Trap(m)),
-                        None => Ok(Reply { items, done: attrs }),
+                        None => Ok(Reply { items, done: attrs, data }),
                     }
                 }
                 _ => {} // e.g. !empty (7.18+)
@@ -176,7 +183,7 @@ impl ApiConn {
         self.s.flush().map_err(io)
     }
 
-    fn read_sentence(&mut self) -> Result<Vec<String>, ApiErr> {
+    fn read_sentence(&mut self) -> Result<Vec<Vec<u8>>, ApiErr> {
         let mut words = Vec::new();
         loop {
             let len = self.read_len()?;
@@ -185,7 +192,7 @@ impl ApiConn {
             }
             let mut buf = vec![0u8; len];
             self.s.read_exact(&mut buf).map_err(io)?;
-            words.push(String::from_utf8_lossy(&buf).into_owned());
+            words.push(buf);
         }
     }
 
@@ -291,23 +298,26 @@ mod tests {
             let reply = |c: &mut ApiConn, words: &[&str]| {
                 c.write_sentence(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>()).unwrap()
             };
+            let read = |c: &mut ApiConn| -> Vec<String> {
+                c.read_sentence().unwrap().into_iter().map(|w| String::from_utf8(w).unwrap()).collect()
+            };
             // 1st login: pre-6.43 style challenge.
-            let s = c.read_sentence().unwrap();
+            let s = read(&mut c);
             assert_eq!(s, ["/login", "=name=admin", "=password=secret"]);
             reply(&mut c, &["!done", "=ret=00112233445566778899aabbccddeeff"]);
             // 2nd login: verify the response.
-            let s = c.read_sentence().unwrap();
+            let s = read(&mut c);
             let mut data = vec![0u8];
             data.extend_from_slice(b"secret");
             data.extend_from_slice(&hex_decode("00112233445566778899aabbccddeeff").unwrap());
             assert_eq!(s[2], format!("=response=00{:x}", md5::compute(&data)));
             reply(&mut c, &["!done"]);
             // A print with two items, then an error.
-            assert_eq!(c.read_sentence().unwrap(), ["/interface/wireless/print"]);
+            assert_eq!(read(&mut c), ["/interface/wireless/print"]);
             reply(&mut c, &["!re", "=.id=*1", "=name=wlan1"]);
             reply(&mut c, &["!re", "=.id=*2", "=name=wlan2"]);
             reply(&mut c, &["!done"]);
-            c.read_sentence().unwrap();
+            read(&mut c);
             reply(&mut c, &["!trap", "=message=no such command prefix"]);
             reply(&mut c, &["!done"]);
         });

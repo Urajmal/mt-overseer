@@ -1,5 +1,6 @@
 //! The main window: clients on the left, the selected client's devices on the right.
 
+use crate::log::Log;
 use crate::model::{now_secs, Client, Device, Proto, Store, UpdateCache, UpdateCheck};
 use crate::routeros::{DeviceInfo, Freq, RouterOs, UpdateInfo, WifiChange, WifiIface};
 use crate::secrets;
@@ -180,6 +181,7 @@ enum Action {
     OpenWifiDialog(Vec<Device>),
     SetSelected(Vec<String>, bool),
     OpenUpdates,
+    OpenLog,
     DismissError,
 }
 
@@ -211,6 +213,10 @@ pub struct OverseerApp {
     update_pending: HashSet<String>,
     update_active: usize,
     upgrades: HashMap<String, Upgrade>,
+    log: Log,
+    log_open: bool,
+    /// The status-bar message last written to the log, to log each one once.
+    last_logged: Option<String>,
 }
 
 impl OverseerApp {
@@ -250,6 +256,9 @@ impl OverseerApp {
             update_pending: HashSet::new(),
             update_active: 0,
             upgrades: HashMap::new(),
+            log: Log::load(),
+            log_open: false,
+            last_logged: None,
         }
     }
 
@@ -295,6 +304,10 @@ impl OverseerApp {
     fn handle(&mut self, ctx: &egui::Context, msg: Msg) {
         match msg {
             Msg::Info(d, r) => {
+                match &r {
+                    Ok(i) => self.log.add(&format!("{}: online, {} {} RouterOS {}", d.name, i.identity, i.board, i.version)),
+                    Err(e) => self.log.add(&format!("ERROR {}: connection test failed: {e}", d.name)),
+                }
                 let s = match r {
                     Ok(info) => Status::Online(info),
                     Err(e) => Status::Failed(e),
@@ -322,6 +335,7 @@ impl OverseerApp {
                     self.notice = Some(format!("{}: {note}. Device switched to {}.", d.name, secure.display_addr()));
                 }
                 Err(e) => {
+                    self.log.add(&format!("ERROR {}: enabling secure access failed: {e}", d.name));
                     self.status.insert(d.id, Status::Failed(e));
                 }
             },
@@ -329,6 +343,19 @@ impl OverseerApp {
                 self.update_active = self.update_active.saturating_sub(1);
                 self.update_pending.remove(&d.id);
                 self.upgrades.remove(&d.id);
+                match &r {
+                    Ok(u) => self.log.add(&format!(
+                        "{}: update check: installed {}, latest {}{}",
+                        d.name,
+                        u.installed,
+                        u.latest.as_deref().unwrap_or("?"),
+                        match (&u.fw_current, &u.fw_upgrade) {
+                            (Some(c), Some(up)) if u.firmware_pending() => format!(", firmware {c} → {up}"),
+                            _ => String::new(),
+                        }
+                    )),
+                    Err(e) => self.log.add(&format!("ERROR {}: update check failed: {e}", d.name)),
+                }
                 self.update_cache
                     .devices
                     .insert(d.id, UpdateCheck { checked_at: now_secs(), result: r });
@@ -352,6 +379,10 @@ impl OverseerApp {
                 self.upgrades.remove(&d.id);
             }
             Msg::WifiApplied(d, r) => {
+                match &r {
+                    Ok(lines) => self.log.add(&format!("{}: WiFi changed: {}", d.name, lines.join("; "))),
+                    Err(e) => self.log.add(&format!("ERROR {}: WiFi change failed: {e}", d.name)),
+                }
                 let s = match r {
                     Ok(lines) => ApplyState::Done(lines),
                     Err(e) => ApplyState::Failed(e),
@@ -495,6 +526,7 @@ impl OverseerApp {
                 }
             }
             Action::OpenUpdates => self.updates_open = true,
+            Action::OpenLog => self.log_open = true,
             Action::DismissError => {
                 self.error = None;
                 self.notice = None;
@@ -1190,25 +1222,44 @@ impl eframe::App for OverseerApp {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(ctx, msg);
         }
+        // Every status-bar message goes to the log once.
+        let current = match (&self.error, &self.notice) {
+            (Some(e), _) => Some(format!("ERROR {e}")),
+            (None, Some(n)) => Some(n.clone()),
+            _ => None,
+        };
+        if current != self.last_logged {
+            if let Some(line) = &current {
+                self.log.add(line);
+            }
+            self.last_logged = current;
+        }
 
         let mut actions = Vec::new();
 
         egui::Panel::bottom("status_bar").show(root, |ui| {
-            ui.horizontal(|ui| match (&self.error, &self.notice) {
-                (Some(e), _) => {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                    if ui.small_button("✕").clicked() {
-                        actions.push(Action::DismissError);
-                    }
+            ui.horizontal(|ui| {
+                if ui.small_button("Log").on_hover_text("Show the last 1000 log lines").clicked() {
+                    actions.push(Action::OpenLog);
                 }
-                (None, Some(n)) => {
-                    ui.colored_label(GREEN, n);
-                    if ui.small_button("✕").clicked() {
-                        actions.push(Action::DismissError);
+                let msg = match (&self.error, &self.notice) {
+                    (Some(e), _) => Some(RichText::new(e).color(ui.visuals().error_fg_color)),
+                    (None, Some(n)) => Some(RichText::new(n).color(GREEN)),
+                    (None, None) => None,
+                };
+                match msg {
+                    Some(text) => {
+                        if ui.small_button("✕").clicked() {
+                            actions.push(Action::DismissError);
+                        }
+                        let l = ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click()));
+                        if l.on_hover_text("Click to open the log").clicked() {
+                            actions.push(Action::OpenLog);
+                        }
                     }
-                }
-                (None, None) => {
-                    ui.weak(format!("Data file: {}", Store::path().display()));
+                    None => {
+                        ui.weak(format!("Data file: {}", Store::path().display()));
+                    }
                 }
             });
         });
@@ -1229,6 +1280,7 @@ impl eframe::App for OverseerApp {
         self.wifi_dialog_window(ctx);
         self.rename_window(ctx);
         self.updates_window(ctx);
+        self.log_window(ctx);
         self.confirm_window(ctx);
     }
 }
@@ -1284,7 +1336,7 @@ impl OverseerApp {
         let mut open = true;
         let mut to_check: Vec<Device> = Vec::new();
         let mut ask: Option<Confirm> = None;
-        let mut to_backup: Vec<(Device, bool)> = Vec::new();
+        let mut to_backup: Vec<(String, Device, bool)> = Vec::new();
         let total: usize = self.store.clients.iter().map(|c| c.devices.len()).sum();
         let warn = ctx.global_style().visuals.warn_fg_color;
 
@@ -1351,8 +1403,14 @@ impl OverseerApp {
                         ui.spinner();
                         ui.label(format!("Checking {} device(s)…", self.update_pending.len()));
                     }
+                    ui.separator();
+                    if ui.button("Backups folder").on_hover_text(backups_dir().display().to_string()).clicked() {
+                        let dir = backups_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    }
                 });
-                ui.weak("Check only reads versions. RSC / BACKUP save a backup in the router's Files. Install / Firmware ask first, then reboot the router.");
+                ui.weak("Check only reads versions. RSC / BACKUP save a backup on the router and download it to Documents\\MT Overseer Backups. Install / Firmware ask first, then reboot the router.");
                 ui.separator();
 
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -1457,17 +1515,17 @@ impl OverseerApp {
                                     }
                                     if ui
                                         .add_enabled(!busy, egui::Button::new("RSC").small())
-                                        .on_hover_text("Save a configuration export (.rsc) in the router's Files")
+                                        .on_hover_text("Save a configuration export (.rsc) in the router's Files and download it to the PC")
                                         .clicked()
                                     {
-                                        to_backup.push(((*d).clone(), false));
+                                        to_backup.push((client.to_string(), (*d).clone(), false));
                                     }
                                     if ui
                                         .add_enabled(!busy, egui::Button::new("BACKUP").small())
-                                        .on_hover_text("Save a binary backup (.backup) in the router's Files")
+                                        .on_hover_text("Save a binary backup (.backup) in the router's Files and download it to the PC")
                                         .clicked()
                                     {
-                                        to_backup.push(((*d).clone(), true));
+                                        to_backup.push((client.to_string(), (*d).clone(), true));
                                     }
                                     let Some(Ok(u)) = check.map(|c| &c.result) else { return };
                                     if let Some(l) = u.latest.as_ref().filter(|_| u.update_available()) {
@@ -1509,16 +1567,80 @@ impl OverseerApp {
         if !to_check.is_empty() {
             self.check_updates(ctx, to_check);
         }
-        for (d, binary) in to_backup {
-            if binary {
-                self.upgrades.insert(d.id.clone(), Upgrade::Running("Saving backup…"));
-                self.run(ctx, d, |ros| ros.backup_binary(), Msg::BackedUp);
-            } else {
-                self.upgrades.insert(d.id.clone(), Upgrade::Running("Exporting .rsc…"));
-                self.run(ctx, d, |ros| ros.backup_rsc(), Msg::BackedUp);
-            }
+        for (client, d, binary) in to_backup {
+            let what = if binary { "Saving backup…" } else { "Exporting .rsc…" };
+            self.upgrades.insert(d.id.clone(), Upgrade::Running(what));
+            self.run(
+                ctx,
+                d,
+                move |ros| {
+                    let (file, size) = if binary { ros.backup_binary()? } else { ros.backup_rsc()? };
+                    let data = ros
+                        .download_file(&file, size)
+                        .map_err(|e| format!("Saved {file} on the router, but could not download it: {e}"))?;
+                    let dir = backups_dir().join(safe_name(&client));
+                    let local = dir.join(file.rsplit('/').next().unwrap_or(&file));
+                    std::fs::create_dir_all(&dir)
+                        .and_then(|_| std::fs::write(&local, &data))
+                        .map_err(|e| format!("Saved {file} on the router, but could not write {}: {e}", local.display()))?;
+                    Ok(format!("Saved {file} on the router and in {} ({} bytes)", local.display(), data.len()))
+                },
+                Msg::BackedUp,
+            );
         }
     }
+
+    fn log_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.log_open;
+        egui::Window::new("Log")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([900.0, 480.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Last {} lines, kept in {}", self.log.lines.len(), Log::path().display()));
+                    if ui.small_button("Open file").clicked() {
+                        let _ = std::process::Command::new("notepad").arg(Log::path()).spawn();
+                    }
+                    if ui.small_button("Copy all").clicked() {
+                        let all: Vec<&str> = self.log.lines.iter().map(String::as_str).collect();
+                        ui.ctx().copy_text(all.join("\n"));
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.log.lines {
+                            let text = RichText::new(line).monospace();
+                            if line.contains("ERROR") {
+                                ui.label(text.color(ui.visuals().error_fg_color));
+                            } else {
+                                ui.label(text);
+                            }
+                        }
+                    });
+            });
+        self.log_open = open;
+    }
+}
+
+/// Documents\MT Overseer Backups: downloaded router backups, one folder per client.
+fn backups_dir() -> std::path::PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("MT Overseer Backups")
+}
+
+fn safe_name(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
+        .collect();
+    let s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() { "_".into() } else { s }
 }
 
 fn checking(ui: &mut egui::Ui) {
