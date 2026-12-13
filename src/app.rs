@@ -1,7 +1,7 @@
 //! The main window: clients on the left, the selected client's devices on the right.
 
 use crate::model::{Client, Device, Store};
-use crate::routeros::{DeviceInfo, RouterOs};
+use crate::routeros::{DeviceInfo, Freq, RouterOs, WifiChange, WifiIface};
 use crate::secrets;
 use eframe::egui::{self, Align2, Color32, RichText, TextEdit};
 use std::collections::{HashMap, HashSet};
@@ -9,18 +9,42 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 const GREEN: Color32 = Color32::from_rgb(60, 170, 90);
 
+const COUNTRIES: &[&str] = &[
+    "Slovenia", "Croatia", "Austria", "Italy", "Germany", "Hungary", "Serbia",
+    "Bosnia and Herzegovina", "Montenegro", "Switzerland", "France", "Spain",
+    "Netherlands", "Belgium", "Poland", "Czech Republic", "Slovakia",
+    "United Kingdom", "Ireland", "United States", "Canada",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Overview,
+    Wifi,
+}
+
 enum Status {
     Checking,
     Online(DeviceInfo),
     Failed(String),
 }
 
+enum WifiState {
+    Loading,
+    Loaded(Vec<WifiIface>),
+    Failed(String),
+}
+
+enum ApplyState {
+    Applying,
+    Done(Vec<String>),
+    Failed(String),
+}
+
 /// Results coming back from background worker threads.
 enum Msg {
-    Info {
-        device_id: String,
-        result: Result<DeviceInfo, String>,
-    },
+    Info(Device, Result<DeviceInfo, String>),
+    Wifi(Device, Result<Vec<WifiIface>, String>),
+    WifiApplied(Device, Result<Vec<String>, String>),
 }
 
 struct DeviceEditor {
@@ -30,6 +54,93 @@ struct DeviceEditor {
     password: String,
     is_new: bool,
     error: Option<String>,
+}
+
+/// Bulk WiFi change. Each setting has a "change" checkbox; unchecked = leave as is.
+#[derive(Default)]
+struct WifiDialog {
+    devices: Vec<Device>,
+    set_ssid: bool,
+    ssid: String,
+    set_pass: bool,
+    pass: String,
+    show_pass: bool,
+    set_country: bool,
+    country: String,
+    set_2g: bool,
+    auto_2g: bool,
+    mhz_2g: String,
+    set_5g: bool,
+    auto_5g: bool,
+    mhz_5g: String,
+    include_virtual: bool,
+    error: Option<String>,
+}
+
+impl WifiDialog {
+    fn new(devices: Vec<Device>) -> Self {
+        Self {
+            devices,
+            auto_2g: true,
+            auto_5g: true,
+            ..Default::default()
+        }
+    }
+
+    fn build(&self) -> Result<WifiChange, String> {
+        let mut ch = WifiChange {
+            include_virtual: self.include_virtual,
+            ..Default::default()
+        };
+        if self.set_ssid {
+            let len = self.ssid.len();
+            if len == 0 || len > 32 {
+                return Err("SSID must be 1–32 characters.".into());
+            }
+            ch.ssid = Some(self.ssid.clone());
+        }
+        if self.set_pass {
+            let len = self.pass.len();
+            if !self.pass.is_ascii() || !(8..=63).contains(&len) {
+                return Err("Passkey must be 8–63 plain (ASCII) characters.".into());
+            }
+            ch.passkey = Some(self.pass.clone());
+        }
+        if self.set_country {
+            let c = self.country.trim();
+            if c.is_empty() {
+                return Err("Choose a country.".into());
+            }
+            ch.country = Some(c.to_string());
+        }
+        let freq = |set: bool, auto: bool, text: &str, range: std::ops::RangeInclusive<u32>, band: &str| {
+            if !set {
+                return Ok(None);
+            }
+            if auto {
+                return Ok(Some(Freq::Auto));
+            }
+            match text.trim().parse::<u32>() {
+                Ok(m) if range.contains(&m) => Ok(Some(Freq::Mhz(m))),
+                _ => Err(format!(
+                    "{band} frequency must be a number from {} to {} MHz.",
+                    range.start(),
+                    range.end()
+                )),
+            }
+        };
+        ch.freq_2g = freq(self.set_2g, self.auto_2g, &self.mhz_2g, 2412..=2484, "2.4 GHz")?;
+        ch.freq_5g = freq(self.set_5g, self.auto_5g, &self.mhz_5g, 5150..=5895, "5 GHz")?;
+        if ch.ssid.is_none()
+            && ch.passkey.is_none()
+            && ch.country.is_none()
+            && ch.freq_2g.is_none()
+            && ch.freq_5g.is_none()
+        {
+            return Err("Tick at least one setting to change.".into());
+        }
+        Ok(ch)
+    }
 }
 
 enum Confirm {
@@ -46,6 +157,8 @@ enum Action {
     EditDevice(String, Device),
     Ask(Confirm),
     Test(Vec<Device>),
+    ReadWifi(Vec<Device>),
+    OpenWifiDialog(Vec<Device>),
     SetSelected(Vec<String>, bool),
     DismissError,
 }
@@ -57,12 +170,16 @@ pub struct OverseerApp {
     error: Option<String>,
     selected_client: Option<String>,
     selected_devices: HashSet<String>,
+    tab: Tab,
     status: HashMap<String, Status>,
+    wifi: HashMap<String, WifiState>,
+    wifi_apply: HashMap<String, ApplyState>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     new_client_name: String,
     rename: Option<(String, String)>,
     editor: Option<DeviceEditor>,
+    wifi_dialog: Option<WifiDialog>,
     confirm: Option<Confirm>,
 }
 
@@ -84,12 +201,16 @@ impl OverseerApp {
             error,
             selected_client,
             selected_devices: HashSet::new(),
+            tab: Tab::Overview,
             status: HashMap::new(),
+            wifi: HashMap::new(),
+            wifi_apply: HashMap::new(),
             tx,
             rx,
             new_client_name: String::new(),
             rename: None,
             editor: None,
+            wifi_dialog: None,
             confirm: None,
         }
     }
@@ -107,22 +228,57 @@ impl OverseerApp {
         self.store.clients.iter_mut().find(|c| c.id == id)
     }
 
-    /// Query each device in its own thread so a slow router never blocks the UI.
-    fn test_devices(&mut self, ctx: &egui::Context, devices: Vec<Device>) {
-        for device in devices {
-            self.status.insert(device.id.clone(), Status::Checking);
-            let tx = self.tx.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let result = secrets::get_password(&device.id)
-                    .and_then(|pw| RouterOs::new(&device, pw.unwrap_or_default()))
-                    .and_then(|ros| ros.info());
-                let _ = tx.send(Msg::Info {
-                    device_id: device.id,
-                    result,
-                });
-                ctx.request_repaint();
-            });
+    /// Runs `job` against one router in its own thread so a slow router never blocks the UI.
+    fn run<T: Send + 'static>(
+        &self,
+        ctx: &egui::Context,
+        device: Device,
+        job: impl FnOnce(&RouterOs) -> Result<T, String> + Send + 'static,
+        done: fn(Device, Result<T, String>) -> Msg,
+    ) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = secrets::get_password(&device.id)
+                .and_then(|pw| RouterOs::new(&device, pw.unwrap_or_default()))
+                .and_then(|ros| job(&ros));
+            let _ = tx.send(done(device, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn read_wifi(&mut self, ctx: &egui::Context, devices: Vec<Device>) {
+        for d in devices {
+            self.wifi.insert(d.id.clone(), WifiState::Loading);
+            self.run(ctx, d, |ros| ros.wifi_interfaces(), Msg::Wifi);
+        }
+    }
+
+    fn handle(&mut self, ctx: &egui::Context, msg: Msg) {
+        match msg {
+            Msg::Info(d, r) => {
+                let s = match r {
+                    Ok(info) => Status::Online(info),
+                    Err(e) => Status::Failed(e),
+                };
+                self.status.insert(d.id, s);
+            }
+            Msg::Wifi(d, r) => {
+                let s = match r {
+                    Ok(list) => WifiState::Loaded(list),
+                    Err(e) => WifiState::Failed(e),
+                };
+                self.wifi.insert(d.id, s);
+            }
+            Msg::WifiApplied(d, r) => {
+                let s = match r {
+                    Ok(lines) => ApplyState::Done(lines),
+                    Err(e) => ApplyState::Failed(e),
+                };
+                self.wifi_apply.insert(d.id.clone(), s);
+                // Show what the router has now.
+                self.read_wifi(ctx, vec![d]);
+            }
         }
     }
 
@@ -169,6 +325,7 @@ impl OverseerApp {
 
         let ed = self.editor.take().expect("editor is open");
         self.status.remove(&ed.device.id);
+        self.wifi.remove(&ed.device.id);
         if let Some(client) = self.client_mut(&ed.client_id) {
             match client.devices.iter_mut().find(|d| d.id == ed.device.id) {
                 Some(existing) => *existing = ed.device,
@@ -221,7 +378,14 @@ impl OverseerApp {
                 });
             }
             Action::Ask(c) => self.confirm = Some(c),
-            Action::Test(devices) => self.test_devices(ctx, devices),
+            Action::Test(devices) => {
+                for d in devices {
+                    self.status.insert(d.id.clone(), Status::Checking);
+                    self.run(ctx, d, |ros| ros.info(), Msg::Info);
+                }
+            }
+            Action::ReadWifi(devices) => self.read_wifi(ctx, devices),
+            Action::OpenWifiDialog(devices) => self.wifi_dialog = Some(WifiDialog::new(devices)),
             Action::SetSelected(ids, on) => {
                 for id in ids {
                     if on {
@@ -243,6 +407,7 @@ impl OverseerApp {
                     for d in &client.devices {
                         secrets::delete_password(&d.id);
                         self.status.remove(&d.id);
+                        self.wifi.remove(&d.id);
                     }
                     if self.selected_client.as_deref() == Some(id.as_str()) {
                         self.selected_client = self.store.clients.first().map(|c| c.id.clone());
@@ -256,6 +421,7 @@ impl OverseerApp {
                     client.devices.retain(|d| d.id != device_id);
                     secrets::delete_password(&device_id);
                     self.status.remove(&device_id);
+                    self.wifi.remove(&device_id);
                     self.selected_devices.remove(&device_id);
                     self.save();
                 }
@@ -316,118 +482,346 @@ impl OverseerApp {
             return;
         };
         let cid = client.id.clone();
+        let chosen: Vec<Device> = client
+            .devices
+            .iter()
+            .filter(|d| self.selected_devices.contains(&d.id))
+            .cloned()
+            .collect();
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.heading(&client.name);
+            ui.add_space(16.0);
+            ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
+            ui.selectable_value(&mut self.tab, Tab::Wifi, "WiFi");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(!client.devices.is_empty(), egui::Button::new("Test all"))
-                    .clicked()
-                {
-                    actions.push(Action::Test(client.devices.clone()));
-                }
-                let chosen: Vec<Device> = client
-                    .devices
-                    .iter()
-                    .filter(|d| self.selected_devices.contains(&d.id))
-                    .cloned()
-                    .collect();
-                if ui
-                    .add_enabled(
-                        !chosen.is_empty(),
-                        egui::Button::new(format!("Test selected ({})", chosen.len())),
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::Test(chosen));
-                }
-                if ui.button("➕ Add device").clicked() {
-                    actions.push(Action::AddDevice(cid.clone()));
+                let has = !client.devices.is_empty();
+                let any = !chosen.is_empty();
+                let n = chosen.len();
+                match self.tab {
+                    Tab::Overview => {
+                        if ui.add_enabled(has, egui::Button::new("Test all")).clicked() {
+                            actions.push(Action::Test(client.devices.clone()));
+                        }
+                        if ui.add_enabled(any, egui::Button::new(format!("Test selected ({n})"))).clicked() {
+                            actions.push(Action::Test(chosen.clone()));
+                        }
+                        if ui.button("➕ Add device").clicked() {
+                            actions.push(Action::AddDevice(cid.clone()));
+                        }
+                    }
+                    Tab::Wifi => {
+                        if ui
+                            .add_enabled(any, egui::Button::new(format!("Change WiFi… ({n})")))
+                            .on_disabled_hover_text("Tick the devices to change first")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenWifiDialog(chosen.clone()));
+                        }
+                        if ui.add_enabled(has, egui::Button::new("Read all")).clicked() {
+                            actions.push(Action::ReadWifi(client.devices.clone()));
+                        }
+                        if ui.add_enabled(any, egui::Button::new(format!("Read selected ({n})"))).clicked() {
+                            actions.push(Action::ReadWifi(chosen.clone()));
+                        }
+                    }
                 }
             });
         });
         ui.separator();
 
         if client.devices.is_empty() {
-            ui.weak("No devices for this client yet. Click \"Add device\".");
+            ui.weak("No devices for this client yet. Click \"Add device\" on the Overview tab.");
             return;
         }
 
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("devices")
-                .striped(true)
-                .num_columns(9)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    let ids: Vec<String> = client.devices.iter().map(|d| d.id.clone()).collect();
-                    let mut all = ids.iter().all(|id| self.selected_devices.contains(id));
-                    if ui.checkbox(&mut all, "").on_hover_text("Select all").changed() {
-                        actions.push(Action::SetSelected(ids, all));
-                    }
-                    for h in ["Name", "Address", "Identity", "RouterOS", "Board", "Uptime", "Status", ""] {
-                        ui.strong(h);
-                    }
-                    ui.end_row();
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| match self.tab {
+            Tab::Overview => self.overview_grid(ui, client, &cid, actions),
+            Tab::Wifi => self.wifi_grid(ui, client, actions),
+        });
+    }
 
-                    for d in &client.devices {
-                        let mut checked = self.selected_devices.contains(&d.id);
-                        if ui.checkbox(&mut checked, "").changed() {
-                            actions.push(Action::SetSelected(vec![d.id.clone()], checked));
+    fn select_all_checkbox(&self, ui: &mut egui::Ui, client: &Client, actions: &mut Vec<Action>) {
+        let ids: Vec<String> = client.devices.iter().map(|d| d.id.clone()).collect();
+        let mut all = ids.iter().all(|id| self.selected_devices.contains(id));
+        if ui.checkbox(&mut all, "").on_hover_text("Select all").changed() {
+            actions.push(Action::SetSelected(ids, all));
+        }
+    }
+
+    fn device_checkbox(&self, ui: &mut egui::Ui, d: &Device, actions: &mut Vec<Action>) {
+        let mut checked = self.selected_devices.contains(&d.id);
+        if ui.checkbox(&mut checked, "").changed() {
+            actions.push(Action::SetSelected(vec![d.id.clone()], checked));
+        }
+    }
+
+    fn overview_grid(&self, ui: &mut egui::Ui, client: &Client, cid: &str, actions: &mut Vec<Action>) {
+        egui::Grid::new("devices")
+            .striped(true)
+            .num_columns(9)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                self.select_all_checkbox(ui, client, actions);
+                for h in ["Name", "Address", "Identity", "RouterOS", "Board", "Uptime", "Status", ""] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+
+                for d in &client.devices {
+                    self.device_checkbox(ui, d, actions);
+                    ui.label(&d.name);
+                    ui.label(d.base_url());
+                    match self.status.get(&d.id) {
+                        Some(Status::Online(i)) => {
+                            ui.label(&i.identity);
+                            ui.label(&i.version);
+                            ui.label(&i.board);
+                            ui.label(&i.uptime);
+                            ui.colored_label(GREEN, "● Online");
                         }
-                        ui.label(&d.name);
-                        ui.label(d.base_url());
-                        match self.status.get(&d.id) {
-                            Some(Status::Online(i)) => {
-                                ui.label(&i.identity);
-                                ui.label(&i.version);
-                                ui.label(&i.board);
-                                ui.label(&i.uptime);
-                                ui.colored_label(GREEN, "● Online");
+                        Some(Status::Checking) => {
+                            for _ in 0..4 {
+                                ui.weak("…");
                             }
-                            Some(Status::Checking) => {
-                                for _ in 0..4 {
-                                    ui.weak("…");
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Checking");
+                            });
+                        }
+                        Some(Status::Failed(e)) => {
+                            for _ in 0..4 {
+                                ui.weak("—");
+                            }
+                            error_label(ui, e);
+                        }
+                        None => {
+                            for _ in 0..4 {
+                                ui.weak("—");
+                            }
+                            ui.weak("Not checked");
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Test").clicked() {
+                            actions.push(Action::Test(vec![d.clone()]));
+                        }
+                        if ui.small_button("Edit").clicked() {
+                            actions.push(Action::EditDevice(cid.to_string(), d.clone()));
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            actions.push(Action::Ask(Confirm::DeleteDevice {
+                                client_id: cid.to_string(),
+                                device_id: d.id.clone(),
+                            }));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn wifi_grid(&self, ui: &mut egui::Ui, client: &Client, actions: &mut Vec<Action>) {
+        egui::Grid::new("wifi")
+            .striped(true)
+            .num_columns(9)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                self.select_all_checkbox(ui, client, actions);
+                for h in ["Device", "Interface", "Package", "Band", "SSID", "Frequency", "Country", "State"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+
+                for d in &client.devices {
+                    self.device_checkbox(ui, d, actions);
+                    ui.label(&d.name);
+                    match self.wifi.get(&d.id) {
+                        None => {
+                            ui.weak("Not read yet");
+                            ui.end_row();
+                        }
+                        Some(WifiState::Loading) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Reading");
+                            });
+                            ui.end_row();
+                        }
+                        Some(WifiState::Failed(e)) => {
+                            error_label(ui, e);
+                            ui.end_row();
+                        }
+                        Some(WifiState::Loaded(list)) if list.is_empty() => {
+                            ui.weak("No WiFi interfaces");
+                            ui.end_row();
+                        }
+                        Some(WifiState::Loaded(list)) => {
+                            for (i, w) in list.iter().enumerate() {
+                                if i > 0 {
+                                    ui.label("");
+                                    ui.label("");
                                 }
+                                let name = match &w.master_interface {
+                                    Some(m) => format!("{}  (virtual on {m})", w.name),
+                                    None => w.name.clone(),
+                                };
+                                ui.label(name);
+                                ui.label(w.pkg.label());
+                                ui.label(w.band.label());
+                                ui.label(&w.ssid);
+                                ui.label(&w.frequency);
+                                ui.label(&w.country);
+                                if w.disabled {
+                                    ui.weak("disabled");
+                                } else if w.running {
+                                    ui.colored_label(GREEN, "● running");
+                                } else {
+                                    ui.colored_label(ui.visuals().warn_fg_color, "● not running");
+                                }
+                                ui.end_row();
+                            }
+                        }
+                    }
+                    // Result of the last change, below the device's interfaces.
+                    if let Some(a) = self.wifi_apply.get(&d.id) {
+                        ui.label("");
+                        ui.label("");
+                        match a {
+                            ApplyState::Applying => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label("Checking");
+                                    ui.label("Applying…");
                                 });
                             }
-                            Some(Status::Failed(e)) => {
-                                for _ in 0..4 {
-                                    ui.weak("—");
-                                }
-                                let short: String = e.chars().take(45).collect();
-                                let short = if short.len() < e.len() { format!("{short}…") } else { short };
-                                ui.colored_label(ui.visuals().error_fg_color, format!("● {short}"))
-                                    .on_hover_text(e);
+                            ApplyState::Done(lines) => {
+                                ui.colored_label(GREEN, format!("✔ {}", lines.join("; ")));
                             }
-                            None => {
-                                for _ in 0..4 {
-                                    ui.weak("—");
-                                }
-                                ui.weak("Not checked");
-                            }
+                            ApplyState::Failed(e) => error_label(ui, &format!("Change failed: {e}")),
                         }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Test").clicked() {
-                                actions.push(Action::Test(vec![d.clone()]));
-                            }
-                            if ui.small_button("Edit").clicked() {
-                                actions.push(Action::EditDevice(cid.clone(), d.clone()));
-                            }
-                            if ui.small_button("Delete").clicked() {
-                                actions.push(Action::Ask(Confirm::DeleteDevice {
-                                    client_id: cid.clone(),
-                                    device_id: d.id.clone(),
-                                }));
-                            }
-                        });
                         ui.end_row();
                     }
+                }
+            });
+    }
+
+    fn wifi_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = self.wifi_dialog.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let n = dlg.devices.len();
+        egui::Window::new(format!("Change WiFi settings: {n} device(s)"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.weak("Only ticked settings are changed. Everything else stays as it is.");
+                ui.add_space(6.0);
+                egui::Grid::new("wifi_form")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut dlg.set_ssid, "SSID");
+                        ui.add_enabled(dlg.set_ssid, TextEdit::singleline(&mut dlg.ssid).hint_text("Network name"));
+                        ui.end_row();
+
+                        ui.checkbox(&mut dlg.set_pass, "Passkey");
+                        ui.add_enabled_ui(dlg.set_pass, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut dlg.pass)
+                                        .password(!dlg.show_pass)
+                                        .hint_text("8–63 characters"),
+                                );
+                                ui.checkbox(&mut dlg.show_pass, "show");
+                            });
+                        });
+                        ui.end_row();
+
+                        ui.checkbox(&mut dlg.set_country, "Country");
+                        ui.add_enabled_ui(dlg.set_country, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(TextEdit::singleline(&mut dlg.country).hint_text("e.g. Slovenia"));
+                                ui.menu_button("▼", |ui| {
+                                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                        for c in COUNTRIES {
+                                            if ui.button(*c).clicked() {
+                                                dlg.country = c.to_string();
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                        ui.end_row();
+
+                        for (label, set, auto, mhz, hint) in [
+                            ("2.4 GHz frequency", &mut dlg.set_2g, &mut dlg.auto_2g, &mut dlg.mhz_2g, "2412–2484"),
+                            ("5 GHz frequency", &mut dlg.set_5g, &mut dlg.auto_5g, &mut dlg.mhz_5g, "5180–5885"),
+                        ] {
+                            ui.checkbox(set, label);
+                            ui.add_enabled_ui(*set, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(auto, true, "Auto");
+                                    ui.radio_value(auto, false, "MHz");
+                                    ui.add_enabled(
+                                        !*auto,
+                                        TextEdit::singleline(mhz).hint_text(hint).desired_width(70.0),
+                                    );
+                                });
+                            });
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut dlg.include_virtual,
+                    "Also change SSID/passkey on virtual interfaces (guest networks)",
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "⚠ Connected WiFi clients will be disconnected briefly.\n\
+                         Country and frequency are changed on main radios only.\n\
+                         Legacy 'wireless': the passkey is saved in the interface's security profile,\n\
+                         so every interface using that profile gets the same passkey.",
+                    )
+                    .color(ui.visuals().warn_fg_color),
+                );
+                ui.add_space(4.0);
+                let names: Vec<&str> = dlg.devices.iter().map(|d| d.name.as_str()).collect();
+                ui.weak(format!("Devices: {}", names.join(", ")));
+                if let Some(e) = &dlg.error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    apply = ui.button(format!("Apply to {n} device(s)")).clicked();
+                    cancel = ui.button("Cancel").clicked();
                 });
-        });
+            });
+
+        if apply {
+            match dlg.build() {
+                Err(e) => dlg.error = Some(e),
+                Ok(change) => {
+                    let dlg = self.wifi_dialog.take().expect("dialog is open");
+                    for d in dlg.devices {
+                        self.wifi_apply.insert(d.id.clone(), ApplyState::Applying);
+                        let change = change.clone();
+                        self.run(ctx, d, move |ros| ros.apply_wifi(&change), Msg::WifiApplied);
+                    }
+                }
+            }
+        } else if cancel || !open {
+            self.wifi_dialog = None;
+        }
     }
 
     fn device_editor_window(&mut self, ctx: &egui::Context) {
@@ -581,19 +975,19 @@ impl OverseerApp {
     }
 }
 
+/// A short red error; the full text shows on hover.
+fn error_label(ui: &mut egui::Ui, e: &str) {
+    let short: String = e.chars().take(60).collect();
+    let short = if short.len() < e.len() { format!("{short}…") } else { short };
+    ui.colored_label(ui.visuals().error_fg_color, format!("● {short}"))
+        .on_hover_text(e);
+}
+
 impl eframe::App for OverseerApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                Msg::Info { device_id, result } => {
-                    let status = match result {
-                        Ok(info) => Status::Online(info),
-                        Err(e) => Status::Failed(e),
-                    };
-                    self.status.insert(device_id, status);
-                }
-            }
+            self.handle(ctx, msg);
         }
 
         let mut actions = Vec::new();
@@ -624,6 +1018,7 @@ impl eframe::App for OverseerApp {
         }
 
         self.device_editor_window(ctx);
+        self.wifi_dialog_window(ctx);
         self.rename_window(ctx);
         self.confirm_window(ctx);
     }

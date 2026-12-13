@@ -10,7 +10,7 @@ A Windows desktop app, written in Rust with [egui](https://github.com/emilk/egui
 - Connection test showing identity, RouterOS version, board and uptime, run in parallel across devices
 
 **Planned**
-- [ ] WiFi settings per client or device: SSID, country, frequency, passkey (`/interface/wifi`, with legacy `/interface/wireless`)
+- [x] WiFi tab: read and bulk-change SSID, passkey, country, 2.4/5 GHz frequency (new `wifi` and legacy `wireless` packages)
 - [ ] RouterOS package update (`/system/package/update`)
 - [ ] RouterBOARD firmware upgrade (`/system/routerboard`)
 - [ ] NTP client (`/system/ntp/client`)
