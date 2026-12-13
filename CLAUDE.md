@@ -29,14 +29,14 @@ Repo: github.com/Urajmal/mt-overseer (private), branch `main`. The user has a li
 
 ## Build / run / ship
 - Tools: `%USERPROFILE%\.cargo\bin` (may not be on PATH in the shell; prefix it), Git at `C:\Program Files\Git\cmd`, `gh` at `C:\Program Files\GitHub CLI\gh.exe`. Python is not installed.
-- `cargo test` (7 tests), then `cargo build --release` → `target\release\mt-overseer.exe`, the file the user runs.
+- `cargo test` (8 tests), then `cargo build --release` → `target\release\mt-overseer.exe`, the file the user runs.
 - Before rebuilding, the running exe must be closed (`taskkill /IM mt-overseer.exe /F`); tell the user it was closed.
 - Commits: author Urajmal with the GitHub noreply email (set in repo config); end messages with the Co-Authored-By line. Push to `origin main` after each finished feature.
 
 ## Status
-Done: clients/devices, connection test, v6 + v7 (REST/API), WiFi tab (read + bulk change), connection label, Enable HTTPS/API-SSL button.
+Done: clients/devices, connection test, v6 + v7 (REST/API), WiFi tab (read + bulk change), connection label, Enable HTTPS/API-SSL button, Updates window (check only; cache in `updates.json`).
 
 Next (agreed plan):
-1. **Updates window**, checking only: one table of all devices from all clients with installed vs latest RouterOS (`/system/package/update/check-for-updates`, plus a fallback of fetching MikroTik's newest-version files per channel from the PC), RouterBOARD firmware (`/system/routerboard`), status colors, filters, parallel checks (~10 at a time), cached results with "last checked".
+1. ~~**Updates window**~~ (done), checking only: one table of all devices from all clients with installed vs latest RouterOS (`/system/package/update/check-for-updates`, plus a fallback of fetching MikroTik's newest-version files per channel from the PC), RouterBOARD firmware (`/system/routerboard`), status colors, filters, parallel checks (~10 at a time), cached results with "last checked".
 2. **Updating:** update now / download + scheduled reboot / firmware upgrade. Back up first, update one test device first, update devices behind the WireGuard hub before the hub, never auto-upgrade v6 → v7.
 3. Later: NTP client, Cloud (enable + show DDNS name), IP services on/off (Telnet, SSH, …).

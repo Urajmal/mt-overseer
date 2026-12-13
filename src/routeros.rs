@@ -4,6 +4,7 @@
 use crate::api::{self, ApiConn, ApiErr};
 use crate::model::Device;
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -761,6 +762,145 @@ fn parse_wireless(it: &Value) -> WifiIface {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Update check (read only: nothing is installed or rebooted)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub identity: String,
+    pub board: String,
+    pub channel: String,
+    pub installed: String,
+    /// Newest version in the device's channel; `None` when it could not be found out.
+    pub latest: Option<String>,
+    /// Where `latest` came from, or why it is missing.
+    pub note: String,
+    /// RouterBOARD firmware; `None` on CHR / x86.
+    pub fw_current: Option<String>,
+    pub fw_upgrade: Option<String>,
+}
+
+impl UpdateInfo {
+    pub fn update_available(&self) -> bool {
+        self.latest
+            .as_deref()
+            .is_some_and(|l| version_key(l) > version_key(&self.installed))
+    }
+
+    pub fn firmware_pending(&self) -> bool {
+        match (&self.fw_current, &self.fw_upgrade) {
+            (Some(c), Some(u)) => version_key(u) > version_key(c),
+            _ => false,
+        }
+    }
+}
+
+/// Sort key for RouterOS versions: "7.17rc2" < "7.17" < "7.17.1".
+fn version_key(v: &str) -> (Vec<u32>, u32, u32) {
+    let v = v.split_whitespace().next().unwrap_or("");
+    let split = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    let (main, pre) = v.split_at(split);
+    let nums = main.split('.').filter_map(|p| p.parse().ok()).collect();
+    let pre_num = first_number(pre).unwrap_or(0);
+    // Releases sort after any beta / rc of the same number.
+    let rank = if pre.is_empty() {
+        3
+    } else if pre.starts_with("rc") {
+        2
+    } else {
+        1
+    };
+    (nums, rank, pre_num)
+}
+
+fn is_true(s: &str) -> bool {
+    matches!(s, "true" | "yes")
+}
+
+/// The newest version MikroTik publishes for a channel, fetched from this PC.
+/// v6 devices only ever look at v6 channels (never suggest v6 → v7).
+pub fn latest_from_mikrotik(installed: &str, channel: &str) -> Result<String, String> {
+    let major = installed.split('.').next().unwrap_or("");
+    let channel = if channel.is_empty() { "stable" } else { channel };
+    let file = match major {
+        "6" => format!("NEWEST6.{channel}"),
+        "7" => format!("NEWESTa7.{channel}"),
+        _ => return Err(format!("Unknown RouterOS version \"{installed}\"")),
+    };
+    let url = format!("https://upgrade.mikrotik.com/routeros/{file}");
+    let http = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http.get(&url).send().map_err(|e| {
+        if e.is_timeout() { format!("{url}: timed out") } else { describe(e) }
+    })?;
+    if !resp.status().is_success() {
+        return Err(format!("{url}: HTTP {}", resp.status().as_u16()));
+    }
+    // The file holds "<version> <build time>".
+    let text = resp.text().map_err(|e| e.to_string())?;
+    let v = text.split_whitespace().next().unwrap_or("").to_string();
+    if v.is_empty() || !v.starts_with(major) {
+        return Err(format!("{url}: unexpected reply"));
+    }
+    Ok(v)
+}
+
+impl RouterOs {
+    pub fn check_updates(&self) -> Result<UpdateInfo, String> {
+        let identity = one(self.get("/system/identity")?);
+        let resource = one(self.get("/system/resource")?);
+        let mut u = UpdateInfo {
+            identity: or_q(st(&identity, "name")),
+            board: or_q(st(&resource, "board-name")),
+            installed: st(&resource, "version").split_whitespace().next().unwrap_or("").to_string(),
+            ..Default::default()
+        };
+
+        // Ask the router itself (needs internet + DNS on the router).
+        self.slow.set(true);
+        let checked = self.post("/system/package/update/check-for-updates", json!({}));
+        self.slow.set(false);
+        let pkg = one(self.get("/system/package/update")?);
+        u.channel = st(&pkg, "channel");
+        let status = st(&pkg, "status");
+        let latest = st(&pkg, "latest-version");
+        let router_failed = match &checked {
+            Err(e) => Some(e.clone()),
+            Ok(_) if latest.is_empty() || status.to_uppercase().starts_with("ERROR") => {
+                Some(if status.is_empty() { "no answer".into() } else { status.clone() })
+            }
+            Ok(_) => None,
+        };
+        match router_failed {
+            None => {
+                u.latest = Some(latest);
+                u.note = status;
+            }
+            Some(why) => match latest_from_mikrotik(&u.installed, &u.channel) {
+                Ok(v) => {
+                    u.latest = Some(v);
+                    u.note = format!("From mikrotik.com (router could not check: {why})");
+                }
+                Err(e) => u.note = format!("Router could not check: {why}. mikrotik.com: {e}"),
+            },
+        }
+
+        // RouterBOARD firmware (missing or routerboard=false on CHR / x86).
+        if let Ok(rb) = self.get("/system/routerboard") {
+            let rb = one(rb);
+            if is_true(&st(&rb, "routerboard")) {
+                u.fw_current = non_empty(st(&rb, "current-firmware"));
+                u.fw_upgrade = non_empty(st(&rb, "upgrade-firmware"));
+            }
+        }
+        Ok(u)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -867,5 +1007,23 @@ mod tests {
         assert!(w.is_virtual());
         assert_eq!(w.band, Band::G2);
         assert_eq!(w.security_profile, "guest");
+    }
+
+    #[test]
+    fn version_order() {
+        assert!(version_key("7.17rc2") < version_key("7.17"));
+        assert!(version_key("7.17beta4") < version_key("7.17rc1"));
+        assert!(version_key("7.17") < version_key("7.17.1"));
+        assert!(version_key("6.49.10") > version_key("6.49.9"));
+        assert!(version_key("7.16.2 (stable)") == version_key("7.16.2"));
+        let u = UpdateInfo {
+            installed: "6.49.10".into(),
+            latest: Some("6.49.17".into()),
+            fw_current: Some("6.49.10".into()),
+            fw_upgrade: Some("6.49.10".into()),
+            ..Default::default()
+        };
+        assert!(u.update_available());
+        assert!(!u.firmware_pending());
     }
 }

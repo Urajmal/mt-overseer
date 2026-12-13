@@ -1,13 +1,16 @@
 //! The main window: clients on the left, the selected client's devices on the right.
 
-use crate::model::{Client, Device, Proto, Store};
-use crate::routeros::{DeviceInfo, Freq, RouterOs, WifiChange, WifiIface};
+use crate::model::{now_secs, Client, Device, Proto, Store, UpdateCache, UpdateCheck};
+use crate::routeros::{DeviceInfo, Freq, RouterOs, UpdateInfo, WifiChange, WifiIface};
 use crate::secrets;
 use eframe::egui::{self, Align2, Color32, RichText, TextEdit};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 const GREEN: Color32 = Color32::from_rgb(60, 170, 90);
+
+/// How many routers are checked for updates at the same time.
+const PARALLEL_CHECKS: usize = 10;
 
 const COUNTRIES: &[&str] = &[
     "Slovenia", "Croatia", "Austria", "Italy", "Germany", "Hungary", "Serbia",
@@ -49,6 +52,7 @@ enum Msg {
     Wifi(Device, Result<Vec<WifiIface>, String>),
     WifiApplied(Device, Result<Vec<String>, String>),
     Secured(Device, Result<(Device, DeviceInfo, String), String>),
+    Updates(Device, Result<UpdateInfo, String>),
 }
 
 struct DeviceEditor {
@@ -165,6 +169,7 @@ enum Action {
     ReadWifi(Vec<Device>),
     OpenWifiDialog(Vec<Device>),
     SetSelected(Vec<String>, bool),
+    OpenUpdates,
     DismissError,
 }
 
@@ -188,6 +193,13 @@ pub struct OverseerApp {
     confirm: Option<Confirm>,
     /// A success message for the status bar.
     notice: Option<String>,
+    updates_open: bool,
+    updates_view: UpdatesView,
+    update_cache: UpdateCache,
+    /// Devices waiting for an update check, and ids queued or running.
+    update_queue: VecDeque<Device>,
+    update_pending: HashSet<String>,
+    update_active: usize,
 }
 
 impl OverseerApp {
@@ -220,6 +232,12 @@ impl OverseerApp {
             wifi_dialog: None,
             confirm: None,
             notice: None,
+            updates_open: false,
+            updates_view: UpdatesView::default(),
+            update_cache: UpdateCache::load(),
+            update_queue: VecDeque::new(),
+            update_pending: HashSet::new(),
+            update_active: 0,
         }
     }
 
@@ -295,6 +313,17 @@ impl OverseerApp {
                     self.status.insert(d.id, Status::Failed(e));
                 }
             },
+            Msg::Updates(d, r) => {
+                self.update_active = self.update_active.saturating_sub(1);
+                self.update_pending.remove(&d.id);
+                self.update_cache
+                    .devices
+                    .insert(d.id, UpdateCheck { checked_at: now_secs(), result: r });
+                if let Err(e) = self.update_cache.save() {
+                    self.error = Some(format!("Could not save update results: {e}"));
+                }
+                self.pump_updates(ctx);
+            }
             Msg::WifiApplied(d, r) => {
                 let s = match r {
                     Ok(lines) => ApplyState::Done(lines),
@@ -304,6 +333,24 @@ impl OverseerApp {
                 // Show what the router has now.
                 self.read_wifi(ctx, vec![d]);
             }
+        }
+    }
+
+    fn check_updates(&mut self, ctx: &egui::Context, devices: Vec<Device>) {
+        for d in devices {
+            if self.update_pending.insert(d.id.clone()) {
+                self.update_queue.push_back(d);
+            }
+        }
+        self.pump_updates(ctx);
+    }
+
+    /// Keeps at most `PARALLEL_CHECKS` update checks running.
+    fn pump_updates(&mut self, ctx: &egui::Context) {
+        while self.update_active < PARALLEL_CHECKS {
+            let Some(d) = self.update_queue.pop_front() else { break };
+            self.update_active += 1;
+            self.run(ctx, d, |ros| ros.check_updates(), Msg::Updates);
         }
     }
 
@@ -420,6 +467,7 @@ impl OverseerApp {
                     }
                 }
             }
+            Action::OpenUpdates => self.updates_open = true,
             Action::DismissError => {
                 self.error = None;
                 self.notice = None;
@@ -466,7 +514,12 @@ impl OverseerApp {
 
     fn clients_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(6.0);
-        ui.heading("Clients");
+        ui.horizontal(|ui| {
+            ui.heading("Clients");
+            if ui.button("⬆ Updates").on_hover_text("RouterOS and firmware versions of all devices").clicked() {
+                actions.push(Action::OpenUpdates);
+            }
+        });
         ui.add_space(4.0);
         // Right-to-left: place the button first, then let the text box take exactly
         // the width that is left, so the row never asks for more than the panel has.
@@ -1123,6 +1176,245 @@ impl eframe::App for OverseerApp {
         self.device_editor_window(ctx);
         self.wifi_dialog_window(ctx);
         self.rename_window(ctx);
+        self.updates_window(ctx);
         self.confirm_window(ctx);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Updates window (checking only)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Show {
+    #[default]
+    All,
+    NeedsUpdate,
+    Errors,
+    NotChecked,
+}
+
+impl Show {
+    const ALL: [Show; 4] = [Show::All, Show::NeedsUpdate, Show::Errors, Show::NotChecked];
+
+    fn label(self) -> &'static str {
+        match self {
+            Show::All => "All devices",
+            Show::NeedsUpdate => "Needs an update",
+            Show::Errors => "Errors / unknown",
+            Show::NotChecked => "Not checked",
+        }
+    }
+}
+
+#[derive(Default)]
+struct UpdatesView {
+    filter: String,
+    show: Show,
+}
+
+/// "5 min ago", "3 h ago", …
+fn ago(t: u64) -> String {
+    let s = now_secs().saturating_sub(t);
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86_400),
+    }
+}
+
+impl OverseerApp {
+    fn updates_window(&mut self, ctx: &egui::Context) {
+        if !self.updates_open {
+            return;
+        }
+        let mut open = true;
+        let mut to_check: Vec<Device> = Vec::new();
+        let total: usize = self.store.clients.iter().map(|c| c.devices.len()).sum();
+        let warn = ctx.global_style().visuals.warn_fg_color;
+
+        // Rows that pass the filter.
+        let needle = self.updates_view.filter.trim().to_lowercase();
+        let show = self.updates_view.show;
+        let mut rows: Vec<(&str, &Device, Option<&UpdateCheck>)> = Vec::new();
+        for c in &self.store.clients {
+            for d in &c.devices {
+                let check = self.update_cache.devices.get(&d.id);
+                let info = check.and_then(|ch| ch.result.as_ref().ok());
+                if !needle.is_empty() {
+                    let mut hay = format!("{} {} {} {}", c.name, d.name, d.host, d.connection);
+                    if let Some(i) = info {
+                        hay.push_str(&format!(" {} {} {}", i.identity, i.board, i.installed));
+                    }
+                    if !hay.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                }
+                let keep = match show {
+                    Show::All => true,
+                    Show::NeedsUpdate => info.is_some_and(|i| i.update_available() || i.firmware_pending()),
+                    Show::Errors => check.is_some() && info.is_none_or(|i| i.latest.is_none()),
+                    Show::NotChecked => check.is_none(),
+                };
+                if keep {
+                    rows.push((&c.name, d, check));
+                }
+            }
+        }
+
+        egui::Window::new("Updates")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([1050.0, 520.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(total > 0, egui::Button::new(format!("Check all ({total})"))).clicked() {
+                        to_check = self.store.clients.iter().flat_map(|c| c.devices.clone()).collect();
+                    }
+                    if ui
+                        .add_enabled(!rows.is_empty(), egui::Button::new(format!("Check shown ({})", rows.len())))
+                        .clicked()
+                    {
+                        to_check = rows.iter().map(|r| r.1.clone()).collect();
+                    }
+                    ui.separator();
+                    ui.add(
+                        TextEdit::singleline(&mut self.updates_view.filter)
+                            .hint_text("Filter: client, device, board, version…")
+                            .desired_width(230.0),
+                    );
+                    egui::ComboBox::from_id_salt("updates_show")
+                        .selected_text(self.updates_view.show.label())
+                        .show_ui(ui, |ui| {
+                            for s in Show::ALL {
+                                ui.selectable_value(&mut self.updates_view.show, s, s.label());
+                            }
+                        });
+                    if !self.update_pending.is_empty() {
+                        ui.separator();
+                        ui.spinner();
+                        ui.label(format!("Checking {} device(s)…", self.update_pending.len()));
+                    }
+                });
+                ui.weak("Only checks: nothing is downloaded, installed or rebooted.");
+                ui.separator();
+
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Grid::new("updates_grid")
+                        .striped(true)
+                        .num_columns(10)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            for h in [
+                                "Client", "Device", "Board", "Channel", "Installed", "Latest", "Firmware",
+                                "Status", "Last checked", "",
+                            ] {
+                                ui.strong(h);
+                            }
+                            ui.end_row();
+
+                            for (client, d, check) in &rows {
+                                ui.label(*client);
+                                ui.label(&d.name).on_hover_text(d.display_addr());
+                                let pending = self.update_pending.contains(&d.id);
+                                match check.map(|c| &c.result) {
+                                    Some(Ok(u)) => {
+                                        ui.label(&u.board);
+                                        ui.label(&u.channel);
+                                        ui.label(&u.installed);
+                                        match &u.latest {
+                                            Some(l) if u.update_available() => {
+                                                ui.colored_label(warn, l);
+                                            }
+                                            Some(l) => {
+                                                ui.label(l);
+                                            }
+                                            None => {
+                                                ui.weak("?");
+                                            }
+                                        }
+                                        match (&u.fw_current, &u.fw_upgrade) {
+                                            (Some(c), Some(up)) if u.firmware_pending() => {
+                                                ui.colored_label(warn, format!("{c} → {up}"));
+                                            }
+                                            (Some(c), _) => {
+                                                ui.label(c);
+                                            }
+                                            _ => {
+                                                ui.weak("—");
+                                            }
+                                        }
+                                        if pending {
+                                            checking(ui);
+                                        } else {
+                                            let mut parts = Vec::new();
+                                            if u.update_available() {
+                                                parts.push("RouterOS update");
+                                            }
+                                            if u.firmware_pending() {
+                                                parts.push("firmware upgrade");
+                                            }
+                                            let resp = if !parts.is_empty() {
+                                                ui.colored_label(warn, format!("⬆ {}", parts.join(" + ")))
+                                            } else if u.latest.is_none() {
+                                                ui.colored_label(ui.visuals().error_fg_color, "? Latest unknown")
+                                            } else {
+                                                ui.colored_label(GREEN, "● Up to date")
+                                            };
+                                            if !u.note.is_empty() {
+                                                resp.on_hover_text(&u.note);
+                                            }
+                                        }
+                                    }
+                                    Some(Err(e)) => {
+                                        for _ in 0..5 {
+                                            ui.weak("—");
+                                        }
+                                        if pending {
+                                            checking(ui);
+                                        } else {
+                                            error_label(ui, e);
+                                        }
+                                    }
+                                    None => {
+                                        for _ in 0..5 {
+                                            ui.weak("—");
+                                        }
+                                        if pending {
+                                            checking(ui);
+                                        } else {
+                                            ui.weak("Not checked");
+                                        }
+                                    }
+                                }
+                                match check {
+                                    Some(c) => ui.label(ago(c.checked_at)),
+                                    None => ui.weak("never"),
+                                };
+                                if ui.add_enabled(!pending, egui::Button::new("Check").small()).clicked() {
+                                    to_check.push((*d).clone());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if rows.is_empty() {
+                        ui.weak(if total == 0 { "No devices yet." } else { "No devices match the filter." });
+                    }
+                });
+            });
+
+        self.updates_open = open;
+        if !to_check.is_empty() {
+            self.check_updates(ctx, to_check);
+        }
+    }
+}
+
+fn checking(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label("Checking");
+    });
 }

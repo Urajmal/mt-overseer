@@ -159,3 +159,49 @@ impl Store {
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 }
+
+/// Last update-check result per device id, saved in %APPDATA%\mt-overseer\updates.json.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateCheck {
+    /// Unix seconds.
+    pub checked_at: u64,
+    pub result: Result<crate::routeros::UpdateInfo, String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct UpdateCache {
+    #[serde(default)]
+    pub devices: std::collections::HashMap<String, UpdateCheck>,
+}
+
+impl UpdateCache {
+    fn path() -> PathBuf {
+        Store::path().with_file_name("updates.json")
+    }
+
+    /// A missing or broken cache is just empty: it only holds check results.
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
