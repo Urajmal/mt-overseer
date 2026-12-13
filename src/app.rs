@@ -433,14 +433,17 @@ impl OverseerApp {
         ui.add_space(6.0);
         ui.heading("Clients");
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        // Right-to-left: place the button first, then let the text box take exactly
+        // the width that is left, so the row never asks for more than the panel has.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let add = ui.button("➕").on_hover_text("Add client").clicked();
             let resp = ui.add(
                 TextEdit::singleline(&mut self.new_client_name)
                     .hint_text("New client name")
-                    .desired_width(ui.available_width() - 34.0),
+                    .desired_width(ui.available_width()),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("➕").on_hover_text("Add client").clicked() || enter {
+            if add || enter {
                 actions.push(Action::AddClient);
             }
         });
@@ -1009,6 +1012,7 @@ impl eframe::App for OverseerApp {
         egui::Panel::left("clients")
             .resizable(true)
             .default_size(230.0)
+            .size_range(170.0..=450.0)
             .show(root, |ui| self.clients_panel(ui, &mut actions));
 
         egui::CentralPanel::default().show(root, |ui| self.devices_panel(ui, &mut actions));
