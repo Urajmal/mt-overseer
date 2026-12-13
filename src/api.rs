@@ -100,11 +100,9 @@ impl ApiConn {
                 .danger_accept_invalid_hostnames(true)
                 .build()
                 .map_err(|e| ApiErr::Io(e.to_string()))?;
-            let tls = connector.connect(host, tcp).map_err(|e| {
-                ApiErr::Io(format!(
-                    "TLS handshake failed: {e} (does api-ssl have a certificate? Use the Enable API-SSL button)"
-                ))
-            })?;
+            let tls = connector
+                .connect(host, tcp)
+                .map_err(|e| ApiErr::Io(crate::routeros::tls_hint(format!("TLS handshake failed: {e}"))))?;
             Stream::Tls(Box::new(tls))
         } else {
             Stream::Plain(tcp)

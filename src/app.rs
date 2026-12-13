@@ -470,7 +470,10 @@ impl OverseerApp {
         ui.add_space(4.0);
         // Right-to-left: place the button first, then let the text box take exactly
         // the width that is left, so the row never asks for more than the panel has.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Allocate just one row: a bare `with_layout` would take the whole panel height
+        // and push the client list out of view.
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let add = ui.button("➕").on_hover_text("Add client").clicked();
             let resp = ui.add(
                 TextEdit::singleline(&mut self.new_client_name)

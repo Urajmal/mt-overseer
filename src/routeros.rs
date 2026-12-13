@@ -786,7 +786,21 @@ fn describe(e: reqwest::Error) -> String {
         msg.push_str(&s.to_string());
         src = s.source();
     }
-    msg
+    tls_hint(msg)
+}
+
+/// Windows reports a broken router certificate as "no common algorithm"; say what to check.
+pub fn tls_hint(msg: String) -> String {
+    let m = msg.to_lowercase();
+    if m.contains("common algorithm") || m.contains("0x80090331") || m.contains("handshake") || m.contains("ssl") {
+        format!(
+            "{msg}. The router's secure service has no usable certificate: check that one is assigned \
+             (/ip service print detail) and that it is signed with a private key (flags K and T in \
+             /certificate print)."
+        )
+    } else {
+        msg
+    }
 }
 
 #[cfg(test)]
