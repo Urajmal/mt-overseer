@@ -1,6 +1,6 @@
 //! The main window: clients on the left, the selected client's devices on the right.
 
-use crate::model::{Client, Device, Store};
+use crate::model::{Client, Device, Proto, Store};
 use crate::routeros::{DeviceInfo, Freq, RouterOs, WifiChange, WifiIface};
 use crate::secrets;
 use eframe::egui::{self, Align2, Color32, RichText, TextEdit};
@@ -22,8 +22,11 @@ enum Tab {
     Wifi,
 }
 
+const CONNECTIONS: &[&str] = &["WireGuard", "Public IP", "LAN", "Back To Home"];
+
 enum Status {
     Checking,
+    Working(String),
     Online(DeviceInfo),
     Failed(String),
 }
@@ -45,6 +48,7 @@ enum Msg {
     Info(Device, Result<DeviceInfo, String>),
     Wifi(Device, Result<Vec<WifiIface>, String>),
     WifiApplied(Device, Result<Vec<String>, String>),
+    Secured(Device, Result<(Device, DeviceInfo, String), String>),
 }
 
 struct DeviceEditor {
@@ -146,6 +150,7 @@ impl WifiDialog {
 enum Confirm {
     DeleteClient(String),
     DeleteDevice { client_id: String, device_id: String },
+    Secure(Device),
 }
 
 /// Things the UI asked for; applied after drawing to keep borrows simple.
@@ -181,6 +186,8 @@ pub struct OverseerApp {
     editor: Option<DeviceEditor>,
     wifi_dialog: Option<WifiDialog>,
     confirm: Option<Confirm>,
+    /// A success message for the status bar.
+    notice: Option<String>,
 }
 
 impl OverseerApp {
@@ -212,6 +219,7 @@ impl OverseerApp {
             editor: None,
             wifi_dialog: None,
             confirm: None,
+            notice: None,
         }
     }
 
@@ -270,6 +278,23 @@ impl OverseerApp {
                 };
                 self.wifi.insert(d.id, s);
             }
+            Msg::Secured(d, r) => match r {
+                Ok((secure, info, note)) => {
+                    // Switch the stored device to the secure protocol.
+                    for c in &mut self.store.clients {
+                        if let Some(existing) = c.devices.iter_mut().find(|x| x.id == d.id) {
+                            existing.https = secure.https;
+                            existing.port = secure.port;
+                        }
+                    }
+                    self.save();
+                    self.status.insert(d.id.clone(), Status::Online(info));
+                    self.notice = Some(format!("{}: {note}. Device switched to {}.", d.name, secure.display_addr()));
+                }
+                Err(e) => {
+                    self.status.insert(d.id, Status::Failed(e));
+                }
+            },
             Msg::WifiApplied(d, r) => {
                 let s = match r {
                     Ok(lines) => ApplyState::Done(lines),
@@ -395,12 +420,22 @@ impl OverseerApp {
                     }
                 }
             }
-            Action::DismissError => self.error = None,
+            Action::DismissError => {
+                self.error = None;
+                self.notice = None;
+            }
         }
     }
 
-    fn confirmed(&mut self, c: Confirm) {
+    fn confirmed(&mut self, ctx: &egui::Context, c: Confirm) {
         match c {
+            Confirm::Secure(device) => {
+                let what = if device.api { "API-SSL" } else { "HTTPS" };
+                self.status
+                    .insert(device.id.clone(), Status::Working(format!("Enabling {what}…")));
+                let d = device.clone();
+                self.run(ctx, device, move |ros| ros.switch_to_secure(&d), Msg::Secured);
+            }
             Confirm::DeleteClient(id) => {
                 if let Some(pos) = self.store.clients.iter().position(|c| c.id == id) {
                     let client = self.store.clients.remove(pos);
@@ -563,11 +598,11 @@ impl OverseerApp {
     fn overview_grid(&self, ui: &mut egui::Ui, client: &Client, cid: &str, actions: &mut Vec<Action>) {
         egui::Grid::new("devices")
             .striped(true)
-            .num_columns(9)
+            .num_columns(10)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
                 self.select_all_checkbox(ui, client, actions);
-                for h in ["Name", "Address", "Identity", "RouterOS", "Board", "Uptime", "Status", ""] {
+                for h in ["Name", "Connection", "Address", "Identity", "RouterOS", "Board", "Uptime", "Status", ""] {
                     ui.strong(h);
                 }
                 ui.end_row();
@@ -575,7 +610,12 @@ impl OverseerApp {
                 for d in &client.devices {
                     self.device_checkbox(ui, d, actions);
                     ui.label(&d.name);
-                    ui.label(d.base_url());
+                    ui.label(&d.connection);
+                    if d.https {
+                        ui.label(format!("🔒 {}", d.display_addr()));
+                    } else {
+                        ui.label(d.display_addr());
+                    }
                     match self.status.get(&d.id) {
                         Some(Status::Online(i)) => {
                             ui.label(&i.identity);
@@ -591,6 +631,15 @@ impl OverseerApp {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label("Checking");
+                            });
+                        }
+                        Some(Status::Working(what)) => {
+                            for _ in 0..4 {
+                                ui.weak("…");
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(what);
                             });
                         }
                         Some(Status::Failed(e)) => {
@@ -609,6 +658,16 @@ impl OverseerApp {
                     ui.horizontal(|ui| {
                         if ui.small_button("Test").clicked() {
                             actions.push(Action::Test(vec![d.clone()]));
+                        }
+                        if !d.https {
+                            let (label, tip) = if d.api {
+                                ("🔒 API-SSL", "Create a certificate on the router, enable api-ssl and switch this device to it")
+                            } else {
+                                ("🔒 HTTPS", "Create a certificate on the router, enable www-ssl and switch this device to it")
+                            };
+                            if ui.small_button(label).on_hover_text(tip).clicked() {
+                                actions.push(Action::Ask(Confirm::Secure(d.clone())));
+                            }
                         }
                         if ui.small_button("Edit").clicked() {
                             actions.push(Action::EditDevice(cid.to_string(), d.clone()));
@@ -851,17 +910,35 @@ impl OverseerApp {
                                 ui.label("Host / IP");
                                 ui.add(TextEdit::singleline(&mut ed.device.host).hint_text("192.168.88.1"));
                                 ui.end_row();
-                                ui.label("Protocol");
+                                ui.label("Connection");
                                 ui.horizontal(|ui| {
-                                    ui.radio_value(&mut ed.device.https, true, "HTTPS (www-ssl)");
-                                    ui.radio_value(&mut ed.device.https, false, "HTTP (www)");
+                                    ui.add(
+                                        TextEdit::singleline(&mut ed.device.connection)
+                                            .hint_text("e.g. WireGuard / Public IP"),
+                                    );
+                                    ui.menu_button("▼", |ui| {
+                                        for c in CONNECTIONS {
+                                            if ui.button(*c).clicked() {
+                                                ed.device.connection = c.to_string();
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.end_row();
+                                ui.label("Protocol");
+                                ui.vertical(|ui| {
+                                    let mut proto = ed.device.proto();
+                                    for p in Proto::ALL {
+                                        ui.radio_value(&mut proto, p, p.label());
+                                    }
+                                    ed.device.set_proto(proto);
+                                    ui.weak("RouterOS v6 needs API or API-SSL.");
                                 });
                                 ui.end_row();
                                 ui.label("Port");
-                                ui.add(
-                                    TextEdit::singleline(&mut ed.port_text)
-                                        .hint_text(if ed.device.https { "443" } else { "80" }),
-                                );
+                                let default_port = ed.device.default_port().to_string();
+                                ui.add(TextEdit::singleline(&mut ed.port_text).hint_text(default_port));
                                 ui.end_row();
                                 ui.label("Username");
                                 ui.text_edit_singleline(&mut ed.device.username);
@@ -876,7 +953,7 @@ impl OverseerApp {
                             });
                         if !ed.device.https {
                             ui.label(
-                                RichText::new("⚠ HTTP sends the password unencrypted. Use it only on a trusted network.")
+                                RichText::new("⚠ Unencrypted: use it only over WireGuard/VPN or a trusted LAN.")
                                     .color(ui.visuals().warn_fg_color),
                             );
                         }
@@ -953,7 +1030,20 @@ impl OverseerApp {
                     .unwrap_or_default();
                 format!("Remove device \"{name}\" from this app?\nNothing is changed on the router.")
             }
+            Confirm::Secure(d) => {
+                let (service, plain) = if d.api { ("api-ssl", "api") } else { ("www-ssl", "www") };
+                format!(
+                    "On \"{}\" the app will:\n\
+                     1. create a self-signed certificate \"mt-overseer-https\" (once),\n\
+                     2. enable {service} with it, limited to the same addresses as {plain} or Winbox,\n\
+                     3. connect over {service} and switch this device to it.\n\n\
+                     {plain} stays enabled: turn it off yourself once {service} works.\n\
+                     Firewall rules are not changed. On old devices, signing can take a minute.",
+                    d.name
+                )
+            }
         };
+        let ok_label = if matches!(c, Confirm::Secure(_)) { "Enable" } else { "Delete" };
         let mut yes = false;
         let mut no = false;
         egui::Window::new("Confirm")
@@ -964,13 +1054,13 @@ impl OverseerApp {
                 ui.label(text);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    yes = ui.button("Delete").clicked();
+                    yes = ui.button(ok_label).clicked();
                     no = ui.button("Cancel").clicked();
                 });
             });
         if yes {
             if let Some(c) = self.confirm.take() {
-                self.confirmed(c);
+                self.confirmed(ctx, c);
             }
         } else if no {
             self.confirm = None;
@@ -996,14 +1086,20 @@ impl eframe::App for OverseerApp {
         let mut actions = Vec::new();
 
         egui::Panel::bottom("status_bar").show(root, |ui| {
-            ui.horizontal(|ui| match &self.error {
-                Some(e) => {
+            ui.horizontal(|ui| match (&self.error, &self.notice) {
+                (Some(e), _) => {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                     if ui.small_button("✕").clicked() {
                         actions.push(Action::DismissError);
                     }
                 }
-                None => {
+                (None, Some(n)) => {
+                    ui.colored_label(GREEN, n);
+                    if ui.small_button("✕").clicked() {
+                        actions.push(Action::DismissError);
+                    }
+                }
+                (None, None) => {
                     ui.weak(format!("Data file: {}", Store::path().display()));
                 }
             });

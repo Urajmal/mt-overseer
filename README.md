@@ -4,10 +4,13 @@ A Windows desktop app, written in Rust with [egui](https://github.com/emilk/egui
 
 ## Status
 
-**v0.1: foundation**
+**Done**
 - Clients, each with its own list of devices
 - Device passwords stored in Windows Credential Manager (never in the data file)
 - Connection test showing identity, RouterOS version, board and uptime, run in parallel across devices
+- RouterOS v6 and v7: REST (HTTP/HTTPS, v7) or binary API (8728 / API-SSL 8729, v6 + v7)
+- Connection label per device (WireGuard, Public IP, …)
+- "Enable HTTPS / API-SSL" button: creates a self-signed certificate, enables www-ssl or api-ssl (limited to the same addresses as www/api/winbox) and switches the device to it
 
 **Planned**
 - [x] WiFi tab: read and bulk-change SSID, passkey, country, 2.4/5 GHz frequency (new `wifi` and legacy `wireless` packages)

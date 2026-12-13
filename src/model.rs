@@ -12,9 +12,36 @@ pub struct Device {
     pub host: String,
     /// `None` means the default port for the protocol (443 / 80).
     pub port: Option<u16>,
-    /// true = REST over HTTPS (`www-ssl` service), false = plain HTTP (`www`).
+    /// Encrypted: REST over HTTPS (`www-ssl`) or API-SSL (`api-ssl`).
     pub https: bool,
+    /// false = REST API (RouterOS v7 only), true = binary API (v6 and v7).
+    #[serde(default)]
+    pub api: bool,
     pub username: String,
+    /// Free-text note on how the device is reached, e.g. "WireGuard" or "Public IP".
+    #[serde(default)]
+    pub connection: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proto {
+    Http,
+    Https,
+    Api,
+    ApiSsl,
+}
+
+impl Proto {
+    pub const ALL: [Proto; 4] = [Proto::Https, Proto::Http, Proto::ApiSsl, Proto::Api];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Proto::Http => "HTTP: REST (www), v7",
+            Proto::Https => "HTTPS: REST (www-ssl), v7",
+            Proto::Api => "API (8728), v6 + v7",
+            Proto::ApiSsl => "API-SSL (8729), v6 + v7",
+        }
+    }
 }
 
 impl Device {
@@ -25,10 +52,50 @@ impl Device {
             host: String::new(),
             port: None,
             https: true,
+            api: false,
             username: "admin".into(),
+            connection: String::new(),
         }
     }
 
+    pub fn proto(&self) -> Proto {
+        match (self.api, self.https) {
+            (false, false) => Proto::Http,
+            (false, true) => Proto::Https,
+            (true, false) => Proto::Api,
+            (true, true) => Proto::ApiSsl,
+        }
+    }
+
+    pub fn set_proto(&mut self, p: Proto) {
+        self.api = matches!(p, Proto::Api | Proto::ApiSsl);
+        self.https = matches!(p, Proto::Https | Proto::ApiSsl);
+    }
+
+    pub fn default_port(&self) -> u16 {
+        match self.proto() {
+            Proto::Http => 80,
+            Proto::Https => 443,
+            Proto::Api => 8728,
+            Proto::ApiSsl => 8729,
+        }
+    }
+
+    /// For showing in the UI, e.g. `api-ssl://203.0.113.5:8729`.
+    pub fn display_addr(&self) -> String {
+        let scheme = match self.proto() {
+            Proto::Http => "http",
+            Proto::Https => "https",
+            Proto::Api => "api",
+            Proto::ApiSsl => "api-ssl",
+        };
+        match self.port {
+            Some(p) => format!("{scheme}://{}:{p}", self.host),
+            None => format!("{scheme}://{}", self.host),
+        }
+    }
+
+    /// REST base URL.
     pub fn base_url(&self) -> String {
         let scheme = if self.https { "https" } else { "http" };
         match self.port {

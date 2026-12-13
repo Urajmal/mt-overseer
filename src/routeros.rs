@@ -1,9 +1,11 @@
 //! Minimal client for the RouterOS v7 REST API (`/rest/...`).
 //! Docs: https://help.mikrotik.com/docs/spaces/ROS/pages/47579162/REST+API
 
+use crate::api::{self, ApiConn, ApiErr};
 use crate::model::Device;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -24,37 +26,115 @@ impl From<ApiError> for String {
     }
 }
 
-pub struct RouterOs {
-    http: reqwest::blocking::Client,
-    base: String,
-    user: String,
-    pass: String,
+enum Transport {
+    /// REST API over HTTP(S), RouterOS v7.
+    Rest {
+        http: reqwest::blocking::Client,
+        base: String,
+        user: String,
+    },
+    /// Binary API (8728/8729), RouterOS v6 and v7. One connection, used from one thread.
+    Api(RefCell<ApiConn>),
 }
+
+pub struct RouterOs {
+    t: Transport,
+    pass: String,
+    /// Long-running command in progress (e.g. signing a certificate): allow more time.
+    slow: Cell<bool>,
+}
+
+const SLOW_TIMEOUT: Duration = Duration::from_secs(180);
 
 impl RouterOs {
     pub fn new(device: &Device, password: String) -> Result<Self, String> {
-        let http = reqwest::blocking::Client::builder()
-            // RouterOS devices almost always use self-signed certificates.
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let t = if device.api {
+            let port = device.port.unwrap_or_else(|| device.default_port());
+            let conn = ApiConn::connect(&device.host, port, device.https, &device.username, &password)
+                .map_err(|e| e.to_string())?;
+            Transport::Api(RefCell::new(conn))
+        } else {
+            let http = reqwest::blocking::Client::builder()
+                // RouterOS devices almost always use self-signed certificates.
+                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true)
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|e| e.to_string())?;
+            Transport::Rest {
+                http,
+                base: device.base_url(),
+                user: device.username.clone(),
+            }
+        };
         Ok(Self {
-            http,
-            base: device.base_url(),
-            user: device.username.clone(),
+            t,
             pass: password,
+            slow: Cell::new(false),
         })
     }
 
+    /// Same REST-style call for both transports: GET path = list, PATCH path/*id = set,
+    /// POST path/command = run a command.
     fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
-        let url = format!("{}/rest{}", self.base, path);
-        let mut req = self
-            .http
-            .request(method, &url)
-            .basic_auth(&self.user, Some(&self.pass));
+        match &self.t {
+            Transport::Rest { http, base, user } => self.rest_call(http, base, user, method, path, body),
+            Transport::Api(conn) => self.api_call(&mut conn.borrow_mut(), method, path, body),
+        }
+    }
+
+    fn api_call(&self, conn: &mut ApiConn, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+        conn.set_timeout(if self.slow.get() { SLOW_TIMEOUT } else { api::TIMEOUT });
+        let mut attrs: Vec<(String, String)> = body
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        let v = match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        (k.clone(), v)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let command = if method == Method::GET {
+            format!("{path}/print")
+        } else if method == Method::PATCH {
+            let (menu, id) = path.rsplit_once('/').unwrap_or((path, ""));
+            attrs.insert(0, (".id".into(), id.into()));
+            format!("{menu}/set")
+        } else {
+            path.to_string()
+        };
+        let to_obj = |a: api::Attrs| Value::Object(a.into_iter().map(|(k, v)| (k, Value::String(v))).collect());
+        match conn.run(&command, &attrs) {
+            Ok(r) if method == Method::GET => Ok(Value::Array(r.items.into_iter().map(to_obj).collect())),
+            Ok(r) => Ok(to_obj(r.done)),
+            Err(ApiErr::Trap(m)) => Err(ApiError {
+                status: Some(400),
+                msg: format!("Router: {m}"),
+            }),
+            Err(ApiErr::Io(m)) => Err(ApiError { status: None, msg: m }),
+        }
+    }
+
+    fn rest_call(
+        &self,
+        http: &reqwest::blocking::Client,
+        base: &str,
+        user: &str,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let url = format!("{base}/rest{path}");
+        let mut req = http.request(method, &url).basic_auth(user, Some(&self.pass));
+        if self.slow.get() {
+            req = req.timeout(SLOW_TIMEOUT);
+        }
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -126,14 +206,136 @@ pub struct DeviceInfo {
 
 impl RouterOs {
     pub fn info(&self) -> Result<DeviceInfo, String> {
-        let identity = self.get("/system/identity")?;
-        let resource = self.get("/system/resource")?;
+        let identity = one(self.get("/system/identity")?);
+        let resource = one(self.get("/system/resource")?);
         Ok(DeviceInfo {
             identity: or_q(st(&identity, "name")),
             version: or_q(st(&resource, "version")),
             board: or_q(st(&resource, "board-name")),
             uptime: or_q(st(&resource, "uptime")),
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enable HTTPS (www-ssl) or API-SSL with a self-signed certificate
+// ---------------------------------------------------------------------------
+
+const CERT_NAME: &str = "mt-overseer-https";
+
+fn is_signed(cert: &Value) -> bool {
+    !st(cert, "fingerprint").is_empty() || st(cert, "private-key") == "true"
+}
+
+fn is_open(address: &str) -> bool {
+    address.is_empty() || address == "0.0.0.0/0"
+}
+
+impl RouterOs {
+    fn find_cert(&self) -> Result<Option<Value>, String> {
+        let certs = self.get("/certificate")?;
+        Ok(certs
+            .as_array()
+            .and_then(|a| a.iter().find(|c| st(c, "name") == CERT_NAME).cloned()))
+    }
+
+    /// Creates and signs a self-signed certificate (once), then enables `www-ssl`
+    /// (REST devices) or `api-ssl` (API devices) with it. Access is limited to the same
+    /// addresses as the plain service or Winbox. Returns a note and the secure port.
+    fn enable_secure_service(&self, api_device: bool, common_name: &str) -> Result<(String, u16), String> {
+        let (target, plain) = if api_device { ("api-ssl", "api") } else { ("www-ssl", "www") };
+
+        let cert = self.find_cert()?;
+        if cert.is_none() {
+            self.post(
+                "/certificate/add",
+                json!({ "name": CERT_NAME, "common-name": common_name,
+                        "days-valid": "3650", "key-usage": "tls-server" }),
+            )?;
+        }
+        if !cert.as_ref().is_some_and(is_signed) {
+            self.slow.set(true);
+            // The argument is called `number` on some versions and `numbers` on others.
+            let result = self
+                .post("/certificate/sign", json!({ "number": CERT_NAME }))
+                .or_else(|e| {
+                    if e.contains("imed out") {
+                        Err(e)
+                    } else {
+                        self.post("/certificate/sign", json!({ "numbers": CERT_NAME }))
+                    }
+                });
+            self.slow.set(false);
+            if let Err(e) = result {
+                return Err(if e.contains("imed out") {
+                    "The router is still signing the certificate (slow device). Wait a minute, then click the button again.".into()
+                } else {
+                    format!("Signing the certificate failed: {e}")
+                });
+            }
+            let mut signed = false;
+            for _ in 0..10 {
+                if self.find_cert()?.as_ref().is_some_and(is_signed) {
+                    signed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            if !signed {
+                return Err("The certificate is not signed yet. Wait a minute, then click the button again.".into());
+            }
+        }
+
+        let services = self.get("/ip/service")?;
+        let services = services.as_array().cloned().unwrap_or_default();
+        let find = |name: &str| services.iter().find(|s| st(s, "name") == name);
+        let svc = find(target).ok_or_else(|| format!("Service {target} not found"))?;
+
+        let mut body = Map::new();
+        body.insert("certificate".into(), json!(CERT_NAME));
+        body.insert("disabled".into(), json!("false"));
+        let current = st(svc, "address");
+        let note = if !is_open(&current) {
+            format!("{target} enabled; access limited to {current}")
+        } else {
+            let copy = [plain, "winbox"]
+                .iter()
+                .filter_map(|n| find(n))
+                .map(|s| st(s, "address"))
+                .find(|a| !is_open(a));
+            match copy {
+                Some(a) => {
+                    body.insert("address".into(), json!(a));
+                    format!("{target} enabled; access limited to {a} (copied from {plain}/winbox)")
+                }
+                None => format!(
+                    "⚠ {target} enabled but open to every address. Limit it: /ip service set {target} address=YOUR.IP/32"
+                ),
+            }
+        };
+        self.patch(&format!("/ip/service/{}", st(svc, ".id")), Value::Object(body))?;
+
+        let default = if api_device { 8729 } else { 443 };
+        let port = st(svc, "port").parse().unwrap_or(default);
+        Ok((note, port))
+    }
+
+    /// Enables the secure service, then proves it works by connecting over it.
+    /// Returns the updated device (switched to the secure protocol), its info and a note.
+    pub fn switch_to_secure(&self, device: &Device) -> Result<(Device, DeviceInfo, String), String> {
+        let (note, port) = self.enable_secure_service(device.api, &device.host)?;
+        let mut secure = device.clone();
+        secure.https = true;
+        secure.port = None;
+        if port != secure.default_port() {
+            secure.port = Some(port);
+        }
+        let info = RouterOs::new(&secure, self.pass.clone())
+            .and_then(|ros| ros.info())
+            .map_err(|e| {
+                format!("{note}, but connecting over it failed: {e}. Check the firewall allows port {port}.")
+            })?;
+        Ok((secure, info, note))
     }
 }
 
@@ -536,6 +738,14 @@ fn parse_wireless(it: &Value) -> WifiIface {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// REST returns single-item menus as an object, the binary API as a one-item list.
+fn one(v: Value) -> Value {
+    match v {
+        Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
+        other => other,
+    }
+}
 
 /// A string property, or "" when absent.
 fn st(v: &Value, key: &str) -> String {
