@@ -5,7 +5,7 @@
   | |  | | | |   | |_| |\ V /  __/ |  \__ \  __/  __/ |
   |_|  |_| |_|    \___/  \_/ \___|_|  |___/\___|\___|_|
 
-        MikroTik RouterOS manager for many clients  -  v0.3.0
+        MikroTik RouterOS manager for many clients  -  v0.4.0
 ===========================================================================
  Author ......: Urajmal
  Platform ....: Windows 10 / 11 (64-bit), single file mt-overseer.exe
@@ -16,16 +16,18 @@
 
 [ WHAT IT DOES ]
  One window for all clients and their MikroTik routers: test connection,
- read/change WiFi, check and install RouterOS + firmware updates, make
- RSC / BACKUP backups, open Winbox already logged in. The app talks to
- the routers directly from your PC (WireGuard tunnel, public IP, LAN).
+ read/change WiFi (SSID, country, passphrase), see LTE signal, push
+ basic settings (NTP, Cloud, services, logging, users), check and
+ install RouterOS + firmware updates, make RSC / BACKUP backups, open
+ Winbox already logged in. The app talks to the routers directly
+ from your PC (WireGuard tunnel, public IP, LAN).
 
 [ START ]
  Run mt-overseer.exe. No installer; copy it anywhere and make a shortcut.
  Circle bottom-left = app version: green up to date, orange update ready,
  grey not checked. Click it (or the gear button) for Settings.
  Window size, position and column widths are remembered. Drag the line
- between column headers (Overview, Updates) to resize a column.
+ between column headers (Overview, WiFi, Updates) to resize a column.
  Reset layout: delete %APPDATA%\mt-overseer\data\app.ron
 
 [ CLIENTS + DEVICES ]
@@ -41,7 +43,28 @@
  - Connect w/ Winbox . open Winbox, log in on port 8291
  - HTTPS / API-SSL ... make CA + certificate, enable encrypted service,
                        switch device to it (HTTPS also disables www)
- - WiFi tab ......... read all / selected, bulk "Change WiFi..."
+ - Header shows the connected device + "Online". Exit button top-left.
+
+[ WIFI TAB ]  (Read all / Read selected)
+ - One row per device, its interfaces below: band, width, mode, SSID,
+   country, authentication, Passphrase button, state, Push.
+ - Edit SSID / country / enabled tick, then that row's Push.
+   Green tick = accepted, red dot = failed (hover for reason).
+ - Passphrase button: shows current passphrase (if readable), where it
+   is set and which interfaces share it; type new one (8-63 chars),
+   Push. A shared security profile changes for all its interfaces.
+   Passphrases are never logged.
+ - Messages go to the Feedback box under the table and to the Log.
+ - LTE table (only if the device has LTE): primary band, session
+   uptime, RSSI, RSRQ, RI, state. Read only.
+
+[ BASIC TAB ]  (tick devices first)
+ - Sections: NTP (+ reset drift), Cloud (+ DNS names), IP services,
+   Logging, SI address-list script (weekly 03:00), User (group full),
+   RoMON. Push per section, or Push all (asks first, services last).
+ - The service the app connects over is never disabled.
+ - Results in the Feedback box. Preset user password is kept in
+   Windows Credential Manager.
 
 [ UPDATES + BACKUPS ]  ("Updates" button)
  - Check: installed vs latest RouterOS + RouterBOARD firmware, 10 at once.
@@ -75,6 +98,8 @@
  401 / login ....... wrong user/password or not enough rights
  REST on v6 ........ not supported, switch device to API
  Backup not saved .. RouterOS < 7.13 keeps it on the router
+ Passphrase "Not
+ available" ........ not set, or hidden (user needs "sensitive" policy)
  Winbox not found .. Settings > Winbox > Change...
 
 ===========================================================================

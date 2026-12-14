@@ -19,10 +19,10 @@
 </style></head><body>
 
 <h1>MT Overseer</h1>
-<p class="sub">User manual · version 0.3.0 · managing MikroTik RouterOS devices for many clients</p>
+<p class="sub">User manual · version 0.4.0 · managing MikroTik RouterOS devices for many clients</p>
 
 <h2>1. What the application does</h2>
-<p>MT Overseer is a single Windows program (<code>mt-overseer.exe</code>) that keeps a list of your clients and their MikroTik routers. From one window you can check that routers answer, read and change WiFi settings, check and install RouterOS and firmware updates, make backups, and open Winbox already logged in. It works with RouterOS v6 and v7.</p>
+<p>MT Overseer is a single Windows program (<code>mt-overseer.exe</code>) that keeps a list of your clients and their MikroTik routers. From one window you can check that routers answer, read and change WiFi settings, see LTE signal values, push basic settings (NTP, Cloud, services, logging, users) to many routers, check and install RouterOS and firmware updates, make backups, and open Winbox already logged in. It works with RouterOS v6 and v7.</p>
 <p>The app talks to each router directly from your PC. There is no server or cloud in between: whatever your PC can reach (WireGuard tunnel, public IP, LAN), the app can manage.</p>
 
 <h2>2. Starting the application</h2>
@@ -60,9 +60,32 @@
  <li><b>🔒 HTTPS</b> / <b>🔒 API-SSL</b>: creates a local CA and certificate on the router, enables the encrypted service (limited to the same addresses as the plain service or Winbox), tests it and switches the device to it. After HTTPS works, plain <code>www</code> is disabled.</li>
  <li><b>Edit</b> / <b>Delete</b> the device entry.</li>
 </ul>
-<p><b>Columns:</b> on Overview and Updates, drag the line between two column headers to make a column wider or narrower. The widths are kept for the next start.</p>
+<p>After a device answers <b>Connect</b>, its name and a green <b>● Online</b> appear next to the client name. Choosing another client disconnects. <b>Exit</b> (top of the clients panel) closes the app and keeps the layout.</p>
+<p><b>Columns:</b> on Overview, WiFi and Updates, drag the line between two column headers to make a column wider or narrower. The widths are kept for the next start.</p>
 <h3>WiFi tab</h3>
-<p><b>Read all</b> / <b>Read selected</b> shows SSID, band, frequency, country and state. Tick devices and click <b>Change WiFi…</b> to set SSID, password, country or frequency on all of them at once. Connected WiFi clients drop briefly.</p>
+<p><b>Read all</b> / <b>Read selected</b> reads the WiFi and LTE interfaces. Each device is a row of its own (tick box, name, read state) with its interfaces listed below it. Both the new <code>wifi</code> package (RouterOS 7.13+) and the older <code>wireless</code> package (v6 and v7) are supported.</p>
+<table>
+ <tr><th>Column</th><th>Meaning</th></tr>
+ <tr><td>Band, Channel width, Mode</td><td>Read only, e.g. <i>5 GHz ax</i>, <i>20/40/80MHz</i>, <i>ap</i>.</td></tr>
+ <tr><td>SSID</td><td>Type a new name (1–32 characters).</td></tr>
+ <tr><td>Country</td><td>Choose from the list. Virtual interfaces (guest networks) follow their master interface.</td></tr>
+ <tr><td>Authentication</td><td>Authentication types, e.g. <i>wpa2-psk,wpa3-psk</i>. Hover to see where they are set.</td></tr>
+ <tr><td>Passphrase</td><td>The <b>Passphrase</b> button opens a window showing the current passphrase (if the router returns it; tick <i>Show passphrases</i>), where it is stored (interface, configuration or security profile) and which other interfaces share it. Type the new passphrase (8–63 characters, or 64 hex digits) and click <b>Push</b>. A shared security profile changes for every interface that uses it. The passphrase is never written to the log.</td></tr>
+ <tr><td>State</td><td>Tick box = enabled (untick to disable), plus running / not running.</td></tr>
+</table>
+<p>Change SSID, country or the enabled box and the row’s <b>Push</b> button turns on; it sends only that row’s changes. After a push the row shows a green <b>✔</b> when the router accepted it or a red <b>●</b> when it failed (hover for the reason). All messages go to the <b>Feedback</b> box under the table and to the Log. Connected WiFi clients drop briefly when SSID, country or passphrase change.</p>
+<p><b>LTE:</b> when a device has LTE interfaces, an LTE table appears below the WiFi table with Primary band (hover for EARFCN and cell ID), Session uptime, RSSI, RSRQ, RI and State. These values are only shown; nothing can be changed there. Click Read again to refresh them.</p>
+<h3>Basic tab</h3>
+<p>Tick the devices first. Each section has its own <b>Push</b>; <b>Push all</b> (bottom right, asks first) sends every section, IP services last. Results appear in the <b>Feedback</b> box. The form values are remembered; the preset user’s password is kept in Windows Credential Manager.</p>
+<ul>
+ <li><b>NTP client</b>: sets the NTP servers; <b>Reset drift</b> (v7 only).</li>
+ <li><b>Cloud</b>: turns IP Cloud DDNS on or off and shows each router’s DNS name.</li>
+ <li><b>IP services</b>: disables the ticked services. The service the app connects over is never disabled.</li>
+ <li><b>Logging</b>: memory lines and critical/info/error/warning to memory.</li>
+ <li><b>SI address list script</b>: adds the script and a weekly scheduler (every 7 days at 03:00).</li>
+ <li><b>User</b>: adds or updates a user with group <i>full</i> (skipped when it is the app’s own login).</li>
+ <li><b>RoMON</b>: enables RoMON.</li>
+</ul>
 
 <h2>4. Updates and backups</h2>
 <p>Click <b>⬆ Updates</b> (top of the clients panel). The table lists every device of every client.</p>
@@ -102,6 +125,7 @@
  <li><b>Log</b> (bottom-left, or click any status message): every action and error with date and time; errors in red; use the filter box to search.</li>
  <li>The window size, position and column widths are kept in <code>%APPDATA%\mt-overseer\data\app.ron</code>. Delete this file to reset the layout.</li>
  <li><b>⚙ Settings</b>: author, license, source code link, app updates (<b>Check now</b>, <b>Download and install</b>, <b>Restart now</b>, <i>Check at start-up</i>), Winbox path and data locations.</li>
+ <li>The WiFi and Basic tabs each have a <b>Feedback</b> box with the latest results; <b>Clear</b> empties it (the Log keeps everything).</li>
 </ul>
 
 <h2>8. Using it on another PC</h2>
@@ -114,6 +138,8 @@
  <tr><td>401 / login failed</td><td>Username or password wrong, or user group lacks rights.</td></tr>
  <tr><td>REST does not work on v6</td><td>REST needs RouterOS v7: switch the device to API.</td></tr>
  <tr><td>Backup not downloaded</td><td>RouterOS older than 7.13: file stays on the router.</td></tr>
+ <tr><td>Current passphrase “Not available”</td><td>Not set, or the router hides it from this user (needs a <i>full</i> user with the <i>sensitive</i> policy).</td></tr>
+ <tr><td>LTE red dot</td><td>The LTE monitor did not answer; hover for the reason. Disabled LTE interfaces are not monitored.</td></tr>
  <tr><td>Winbox not found</td><td>Settings → Winbox → Change…, point to <code>winbox.exe</code> / <code>WinBox.exe</code>.</td></tr>
 </table>
 </body></html>
