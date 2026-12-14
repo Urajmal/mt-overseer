@@ -13,7 +13,9 @@ use crate::theme::{AMBER, BLUE, GREEN};
 use egui_extras::{Column, TableBuilder};
 
 mod basic;
+mod wifi;
 use basic::{BasicJob, FeedLine};
+use wifi::{PassDialog, WifiState};
 
 /// How many routers are checked for updates at the same time.
 const PARALLEL_CHECKS: usize = 10;
@@ -41,64 +43,10 @@ enum Status {
     Failed(String),
 }
 
-enum WifiState {
-    Loading,
-    Loaded(Vec<WifiRow>),
-    Failed(String),
-}
-
 enum ApplyState {
     Applying,
     Done(String),
     Failed(String),
-}
-
-/// One WiFi interface as read from the router, plus the values being edited in the table.
-struct WifiRow {
-    iface: WifiIface,
-    ssid: String,
-    country: String,
-    enabled: bool,
-    push: Option<ApplyState>,
-}
-
-impl WifiRow {
-    fn new(iface: WifiIface) -> Self {
-        Self {
-            ssid: iface.ssid.clone(),
-            country: iface.country.clone(),
-            enabled: !iface.disabled,
-            iface,
-            push: None,
-        }
-    }
-
-    /// What differs from the router. Country follows the master on virtual interfaces.
-    fn edit(&self) -> WifiEdit {
-        let i = &self.iface;
-        WifiEdit {
-            ssid: (self.ssid != i.ssid).then(|| self.ssid.clone()),
-            country: (!i.is_virtual() && !self.country.eq_ignore_ascii_case(&i.country))
-                .then(|| self.country.clone()),
-            disabled: (self.enabled == i.disabled).then_some(!self.enabled),
-        }
-    }
-
-    /// Marks a pushed change as the router's state.
-    fn pushed(&mut self, e: &WifiEdit) {
-        if let Some(s) = &e.ssid {
-            self.iface.ssid = s.clone();
-        }
-        if let Some(c) = &e.country {
-            self.iface.country = c.clone();
-        }
-        if let Some(d) = e.disabled {
-            self.iface.disabled = d;
-            if d {
-                self.iface.running = false;
-            }
-        }
-    }
 }
 
 /// A finished RSC / BACKUP job.
@@ -114,6 +62,8 @@ enum Msg {
     Wifi(Device, Result<Vec<WifiIface>, String>),
     /// Device, interface name, the change sent, result.
     WifiPushed(Device, String, WifiEdit, Result<String, String>),
+    /// Device, interface name, the new passphrase, result.
+    WifiPass(Device, String, String, Result<String, String>),
     Secured(Device, Result<(Device, DeviceInfo, String), String>),
     Updates(Device, Result<UpdateInfo, String>),
     Upgraded(Device, Result<String, String>),
@@ -171,6 +121,7 @@ enum Action {
     Test(Vec<Device>),
     ReadWifi(Vec<Device>),
     PushWifi(Device, WifiIface, WifiEdit),
+    OpenPass(Device, WifiIface),
     SetSelected(Vec<String>, bool),
     OpenUpdates,
     OpenLog,
@@ -219,6 +170,8 @@ pub struct OverseerApp {
     settings_open: bool,
     app_update: AppUpdate,
     basic_feed: VecDeque<FeedLine>,
+    wifi_feed: VecDeque<FeedLine>,
+    wifi_pass: Option<PassDialog>,
     basic_running: usize,
     cloud_dns: HashMap<String, String>,
     basic_pass: String,
@@ -270,6 +223,8 @@ impl OverseerApp {
             settings_open: false,
             app_update: AppUpdate::Idle,
             basic_feed: VecDeque::new(),
+            wifi_feed: VecDeque::new(),
+            wifi_pass: None,
             basic_running: 0,
             cloud_dns: HashMap::new(),
             basic_pass: secrets::get_password(secrets::BASIC_USER_KEY).ok().flatten().unwrap_or_default(),
@@ -365,13 +320,7 @@ impl OverseerApp {
                 };
                 self.status.insert(d.id, s);
             }
-            Msg::Wifi(d, r) => {
-                let s = match r {
-                    Ok(list) => WifiState::Loaded(list.into_iter().map(WifiRow::new).collect()),
-                    Err(e) => WifiState::Failed(e),
-                };
-                self.wifi.insert(d.id, s);
-            }
+            Msg::Wifi(d, r) => self.wifi_read_done(d, r),
             Msg::Secured(d, r) => match r {
                 Ok((secure, info, note)) => {
                     // Switch the stored device to the secure protocol.
@@ -478,23 +427,8 @@ impl OverseerApp {
                 self.cloud_dns.insert(id, name);
             }
             Msg::BasicDone => self.basic_running = self.basic_running.saturating_sub(1),
-            Msg::WifiPushed(d, name, edit, r) => {
-                match &r {
-                    Ok(t) => self.log.add(&format!("{}: WiFi {name}: {t}", d.name)),
-                    Err(e) => self.log.add(&format!("ERROR {}: WiFi {name} change failed: {e}", d.name)),
-                }
-                if let Some(WifiState::Loaded(rows)) = self.wifi.get_mut(&d.id) {
-                    if let Some(row) = rows.iter_mut().find(|w| w.iface.name == name) {
-                        row.push = Some(match r {
-                            Ok(t) => {
-                                row.pushed(&edit);
-                                ApplyState::Done(t)
-                            }
-                            Err(e) => ApplyState::Failed(e),
-                        });
-                    }
-                }
-            }
+            Msg::WifiPushed(d, name, edit, r) => self.wifi_pushed(d, name, edit, r),
+            Msg::WifiPass(d, name, pass, r) => self.pass_pushed(d, name, pass, r),
         }
     }
 
@@ -599,21 +533,8 @@ impl OverseerApp {
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::SelectClient(id) => self.switch_client(Some(id)),
-            Action::PushWifi(d, iface, edit) => {
-                if let Some(WifiState::Loaded(rows)) = self.wifi.get_mut(&d.id) {
-                    if let Some(row) = rows.iter_mut().find(|w| w.iface.name == iface.name) {
-                        row.push = Some(ApplyState::Applying);
-                    }
-                }
-                let name = iface.name.clone();
-                let sent = edit.clone();
-                self.run(
-                    ctx,
-                    d,
-                    move |ros| ros.set_wifi_iface(&iface, &edit),
-                    move |d, r| Msg::WifiPushed(d, name, sent, r),
-                );
-            }
+            Action::PushWifi(d, iface, edit) => self.push_wifi(ctx, d, iface, edit),
+            Action::OpenPass(d, iface) => self.open_pass(d, iface),
             Action::AddClient => {
                 let name = self.new_client_name.trim().to_string();
                 if !name.is_empty() {
@@ -938,8 +859,7 @@ impl OverseerApp {
 
         if self.tab == Tab::Wifi {
             let devices = client.devices.clone();
-            let (selected, wifi) = (&self.selected_devices, &mut self.wifi);
-            tinted_table(ui, "wifi_scroll", |ui| wifi_table(ui, &devices, selected, wifi, actions));
+            self.wifi_tab(ui, &devices, actions);
             return;
         }
 
@@ -1313,176 +1233,6 @@ fn update_error_label(ui: &mut egui::Ui, e: &str) {
 
 /// A striped table whose columns can be dragged wider/narrower; widths are remembered
 /// (egui memory is saved by eframe). Scrolling is left to the surrounding `tinted_table`.
-/// WiFi tab: one row per interface. SSID, country and enabled state are edited in place;
-/// a row's Push button sends only what was changed on that row.
-fn wifi_table(
-    ui: &mut egui::Ui,
-    devices: &[Device],
-    selected: &HashSet<String>,
-    wifi: &mut HashMap<String, WifiState>,
-    actions: &mut Vec<Action>,
-) {
-    const ROW_H: f32 = 30.0;
-    let mut table = resizable_table(ui, "wifi_table").column(Column::exact(26.0));
-    for w in [120.0, 150.0, 100.0, 110.0, 90.0, 170.0, 160.0, 140.0] {
-        table = table.column(Column::initial(w).at_least(50.0).clip(true));
-    }
-    table
-        .column(Column::remainder().at_least(220.0))
-        .header(ROW_H, |mut r| {
-            r.col(|ui| {
-                let ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
-                let mut all = ids.iter().all(|id| selected.contains(id));
-                if ui.checkbox(&mut all, "").on_hover_text("Select all").changed() {
-                    actions.push(Action::SetSelected(ids, all));
-                }
-            });
-            for h in ["Device", "Interface", "Band", "Channel width", "Mode", "SSID", "Country", "State", ""] {
-                r.col(|ui| {
-                    ui.strong(h);
-                });
-            }
-        })
-        .body(|mut body| {
-            for d in devices {
-                let device_cells = |row: &mut egui_extras::TableRow, first: bool, actions: &mut Vec<Action>| {
-                    row.col(|ui| {
-                        if first {
-                            let mut checked = selected.contains(&d.id);
-                            if ui.checkbox(&mut checked, "").changed() {
-                                actions.push(Action::SetSelected(vec![d.id.clone()], checked));
-                            }
-                        }
-                    });
-                    row.col(|ui| {
-                        if first {
-                            ui.label(&d.name);
-                        }
-                    });
-                };
-                let rows = match wifi.get_mut(&d.id) {
-                    Some(WifiState::Loaded(rows)) if !rows.is_empty() => rows,
-                    other => {
-                        body.row(ROW_H, |mut row| {
-                            device_cells(&mut row, true, actions);
-                            row.col(|ui| match other {
-                                None => {
-                                    ui.weak("Not read yet");
-                                }
-                                Some(WifiState::Loading) => {
-                                    ui.spinner();
-                                    ui.label("Reading");
-                                }
-                                Some(WifiState::Failed(e)) => error_label(ui, e),
-                                Some(WifiState::Loaded(_)) => {
-                                    ui.weak("No WiFi interfaces");
-                                }
-                            });
-                            for _ in 0..7 {
-                                row.col(|_| {});
-                            }
-                        });
-                        continue;
-                    }
-                };
-                for (i, w) in rows.iter_mut().enumerate() {
-                    body.row(ROW_H, |mut row| {
-                        device_cells(&mut row, i == 0, actions);
-                        let virt = w.iface.is_virtual();
-                        row.col(|ui| {
-                            let r = ui.label(&w.iface.name);
-                            if let Some(m) = &w.iface.master_interface {
-                                r.on_hover_text(format!("Virtual interface on {m}"));
-                                ui.weak("virtual");
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(w.iface.band_label());
-                        });
-                        row.col(|ui| {
-                            ui.label(&w.iface.width);
-                        });
-                        row.col(|ui| {
-                            ui.label(&w.iface.mode);
-                        });
-                        row.col(|ui| {
-                            let width = ui.available_width();
-                            ui.add(TextEdit::singleline(&mut w.ssid).desired_width(width));
-                        });
-                        row.col(|ui| {
-                            if virt {
-                                ui.weak(&w.country).on_hover_text("Follows the master interface");
-                                return;
-                            }
-                            let width = (ui.available_width() - 8.0).max(60.0);
-                            let shown = if w.country.is_empty() { "—" } else { w.country.as_str() };
-                            egui::ComboBox::from_id_salt(("wifi_country", &d.id, &w.iface.name))
-                                .selected_text(shown)
-                                .width(width)
-                                .height(300.0)
-                                .show_ui(ui, |ui| {
-                                    let current = w.iface.country.clone();
-                                    if !current.is_empty()
-                                        && !COUNTRIES.iter().any(|c| c.eq_ignore_ascii_case(&current))
-                                    {
-                                        ui.selectable_value(&mut w.country, current.clone(), &current);
-                                    }
-                                    for c in COUNTRIES {
-                                        let on = w.country.eq_ignore_ascii_case(c);
-                                        if ui.selectable_label(on, *c).clicked() {
-                                            w.country = c.to_string();
-                                        }
-                                    }
-                                });
-                        });
-                        row.col(|ui| {
-                            ui.checkbox(&mut w.enabled, "")
-                                .on_hover_text("Enabled (untick to disable the interface)");
-                            if w.iface.disabled {
-                                ui.weak("disabled");
-                            } else if w.iface.running {
-                                ui.colored_label(GREEN, "● running");
-                            } else {
-                                ui.colored_label(AMBER, "● not running");
-                            }
-                        });
-                        row.col(|ui| {
-                            let edit = w.edit();
-                            let changed = edit.ssid.is_some() || edit.country.is_some() || edit.disabled.is_some();
-                            let len = w.ssid.len();
-                            let valid = (1..=32).contains(&len);
-                            let busy = matches!(w.push, Some(ApplyState::Applying));
-                            let btn = ui
-                                .add_enabled(changed && valid && !busy, egui::Button::new("Push").small())
-                                .on_hover_text("Send this row's changes to the router")
-                                .on_disabled_hover_text(if !valid {
-                                    "SSID must be 1–32 characters"
-                                } else {
-                                    "Change SSID, country or the enabled box first"
-                                });
-                            if btn.clicked() {
-                                actions.push(Action::PushWifi(d.clone(), w.iface.clone(), edit));
-                            }
-                            match &w.push {
-                                Some(ApplyState::Applying) => {
-                                    ui.spinner();
-                                }
-                                Some(ApplyState::Failed(e)) => error_label(ui, e),
-                                _ if changed => {
-                                    ui.colored_label(AMBER, "● changed");
-                                }
-                                Some(ApplyState::Done(t)) => {
-                                    ui.colored_label(GREEN, format!("✔ {t}"));
-                                }
-                                None => {}
-                            }
-                        });
-                    });
-                }
-            }
-        });
-}
-
 fn resizable_table<'a>(ui: &'a mut egui::Ui, id: &str) -> TableBuilder<'a> {
     TableBuilder::new(ui)
         .id_salt(id)
@@ -1581,6 +1331,7 @@ impl eframe::App for OverseerApp {
         self.confirm_window(ctx);
         self.winbox_path_window(ctx);
         self.settings_window(ctx);
+        self.pass_window(ctx);
     }
 }
 

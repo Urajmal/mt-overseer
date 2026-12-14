@@ -7,6 +7,7 @@ use crate::routeros::{RouterOs, SI_SCRIPT, SI_SCRIPT_NAME};
 use crate::secrets;
 use crate::theme::GREEN;
 use eframe::egui::{self, RichText, TextEdit};
+use std::collections::VecDeque;
 
 const LOG_LINES: &[u32] = &[1000, 2000, 3000, 5000, 10000];
 const FEEDBACK_KEEP: usize = 300;
@@ -77,13 +78,62 @@ pub(super) struct FeedLine {
     err: bool,
 }
 
+/// Adds a timestamped line to a feedback box, keeping the last `FEEDBACK_KEEP`.
+pub(super) fn push_feed(feed: &mut VecDeque<FeedLine>, text: String, err: bool) {
+    feed.push_back(FeedLine { time: chrono::Local::now().format("%H:%M:%S").to_string(), text, err });
+    while feed.len() > FEEDBACK_KEEP {
+        feed.pop_front();
+    }
+}
+
+/// "Feedback" heading (with a spinner while `busy`) and a scrolling box of lines, errors red.
+pub(super) fn feedback_box(
+    ui: &mut egui::Ui,
+    id: &str,
+    feed: &mut VecDeque<FeedLine>,
+    busy: Option<String>,
+    height: f32,
+    empty: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Feedback").strong());
+        if let Some(b) = busy {
+            ui.spinner();
+            ui.weak(b);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Clear").clicked() {
+                feed.clear();
+            }
+        });
+    });
+    let err_color = ui.visuals().error_fg_color;
+    egui::Frame::new()
+        .fill(super::table_tint(ui))
+        .inner_margin(6.0)
+        .corner_radius(4.0)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(height)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if feed.is_empty() {
+                        ui.weak(empty);
+                    }
+                    for l in feed.iter() {
+                        let t = RichText::new(format!("{}  {}", l.time, l.text));
+                        ui.label(if l.err { t.color(err_color) } else { t });
+                    }
+                });
+        });
+}
+
 impl OverseerApp {
     pub(super) fn feedback(&mut self, text: String, err: bool) {
         self.log.add(&if err { format!("ERROR {text}") } else { text.clone() });
-        self.basic_feed.push_back(FeedLine { time: chrono::Local::now().format("%H:%M:%S").to_string(), text, err });
-        while self.basic_feed.len() > FEEDBACK_KEEP {
-            self.basic_feed.pop_front();
-        }
+        push_feed(&mut self.basic_feed, text, err);
     }
 
     /// One thread per device; jobs run in order over one connection.
@@ -289,39 +339,8 @@ impl OverseerApp {
 
         // Feedback.
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Feedback").strong());
-            if self.basic_running > 0 {
-                ui.spinner();
-                ui.weak(format!("{} device(s) working…", self.basic_running));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Clear").clicked() {
-                    self.basic_feed.clear();
-                }
-            });
-        });
-        let err_color = ui.visuals().error_fg_color;
-        egui::Frame::new()
-            .fill(super::table_tint(ui))
-            .inner_margin(6.0)
-            .corner_radius(4.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("basic_feed")
-                    .max_height(feed_h)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if self.basic_feed.is_empty() {
-                            ui.weak("Results of each push appear here.");
-                        }
-                        for l in &self.basic_feed {
-                            let t = RichText::new(format!("{}  {}", l.time, l.text));
-                            ui.label(if l.err { t.color(err_color) } else { t });
-                        }
-                    });
-            });
+        let busy = (self.basic_running > 0).then(|| format!("{} device(s) working…", self.basic_running));
+        feedback_box(ui, "basic_feed", &mut self.basic_feed, busy, feed_h, "Results of each push appear here.");
         ui.add_space(4.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui

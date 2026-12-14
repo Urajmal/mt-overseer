@@ -463,6 +463,36 @@ pub struct WifiIface {
     pub running: bool,
     /// Set for virtual interfaces (guest networks etc.).
     pub master_interface: Option<String>,
+    pub security: WifiSecurity,
+}
+
+/// Authentication of one interface and where its passphrase is stored.
+#[derive(Clone, Debug, Default)]
+pub struct WifiSecurity {
+    /// e.g. `wpa2-psk,wpa3-psk`; empty when unknown.
+    pub auth: String,
+    /// `None` when the router did not return it (not set, or hidden from this user).
+    pub passphrase: Option<String>,
+    /// Where the passphrase is set, e.g. `interface` or `security profile 'home'`.
+    pub source: String,
+    /// Menu item to change (`menu/*id`) and the properties that hold the passphrase.
+    path: String,
+    keys: Vec<&'static str>,
+}
+
+impl WifiSecurity {
+    /// True when both interfaces take their passphrase from the same place.
+    pub fn same_target(&self, other: &WifiSecurity) -> bool {
+        !self.path.is_empty() && self.path == other.path && self.keys == other.keys
+    }
+}
+
+/// A WPA passphrase RouterOS accepts: 8–63 printable ASCII characters or 64 hex digits.
+pub fn valid_passphrase(p: &str) -> bool {
+    let n = p.len();
+    p.is_ascii()
+        && ((8..=63).contains(&n) && p.bytes().all(|b| (0x20..0x7f).contains(&b))
+            || n == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl WifiIface {
@@ -502,15 +532,21 @@ impl RouterOs {
                 .flatten()
                 .unwrap_or_default();
             let radios = self.list_optional("/interface/wifi/radio").ok().flatten().unwrap_or_default();
+            let secs = self.list_optional("/interface/wifi/security").ok().flatten().unwrap_or_default();
             for it in items {
-                out.push(parse_wifi(it, &channels, &configs, &radios));
+                out.push(parse_wifi(it, &channels, &configs, &radios, &secs));
             }
         }
 
         let legacy = self.list_optional("/interface/wireless")?;
         if let Some(items) = &legacy {
+            let profiles = self
+                .list_optional("/interface/wireless/security-profiles")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             for it in items {
-                out.push(parse_wireless(it));
+                out.push(parse_wireless(it, &profiles));
             }
         }
 
@@ -549,6 +585,82 @@ impl RouterOs {
         self.patch(&format!("{}/{}", iface.pkg.path(), iface.id), Value::Object(body))?;
         Ok(what.join(", "))
     }
+
+    /// Sets the WPA passphrase where the interface takes it from (interface, configuration
+    /// or security profile; a shared profile changes it for every interface using it).
+    pub fn set_wifi_passphrase(&self, iface: &WifiIface, pass: &str) -> Result<String, String> {
+        if !valid_passphrase(pass) {
+            return Err("Passphrase must be 8–63 characters (or 64 hex digits)".into());
+        }
+        let s = &iface.security;
+        if s.path.is_empty() || s.keys.is_empty() {
+            return Err("Could not find where this interface's passphrase is set".into());
+        }
+        let body: Map<String, Value> = s.keys.iter().map(|k| (k.to_string(), json!(pass))).collect();
+        self.patch(&s.path, Value::Object(body))?;
+        Ok(format!("passphrase changed ({})", s.source))
+    }
+}
+
+/// Security of a `wifi` package interface: inline values first, then its security profile,
+/// then its configuration profile's inline values and security profile.
+fn wifi_security(it: &Value, config: Option<&Value>, secs: &[Value]) -> WifiSecurity {
+    let iface_path = format!("{}/{}", WifiPkg::Wifi.path(), st(it, ".id"));
+    let own = |v: &Value, path: String, source: String| -> Option<WifiSecurity> {
+        let pass = st(v, "security.passphrase");
+        let auth = st(v, "security.authentication-types");
+        (!pass.is_empty() || !auth.is_empty()).then(|| WifiSecurity {
+            auth,
+            passphrase: non_empty(pass),
+            source,
+            path,
+            keys: vec!["security.passphrase"],
+        })
+    };
+    let profile = |name: String| -> Option<WifiSecurity> {
+        let p = find_by_name(secs, &name)?;
+        Some(WifiSecurity {
+            auth: st(p, "authentication-types"),
+            passphrase: non_empty(st(p, "passphrase")),
+            source: format!("security profile '{name}'"),
+            path: format!("/interface/wifi/security/{}", st(p, ".id")),
+            keys: vec!["passphrase"],
+        })
+    };
+    if let Some(s) = own(it, iface_path.clone(), "interface".into()) {
+        return s;
+    }
+    if let Some(s) = profile(st(it, "security")) {
+        return s;
+    }
+    if let Some(c) = config {
+        let name = st(c, "name");
+        if let Some(s) = own(c, format!("/interface/wifi/configuration/{}", st(c, ".id")), format!("configuration '{name}'")) {
+            return s;
+        }
+        if let Some(s) = profile(st(c, "security")) {
+            return s;
+        }
+    }
+    // Nothing set yet: a new passphrase goes on the interface itself.
+    WifiSecurity { source: "interface".into(), path: iface_path, keys: vec!["security.passphrase"], ..Default::default() }
+}
+
+/// Security of a legacy `wireless` interface: always its security profile.
+fn wireless_security(it: &Value, profiles: &[Value]) -> WifiSecurity {
+    let name = st(it, "security-profile");
+    let Some(p) = find_by_name(profiles, &name) else {
+        return WifiSecurity { source: format!("security profile '{name}' (not found)"), ..Default::default() };
+    };
+    let auth = if st(p, "mode") == "none" { "none (open)".to_string() } else { st(p, "authentication-types") };
+    let pass = non_empty(st(p, "wpa2-pre-shared-key")).or_else(|| non_empty(st(p, "wpa-pre-shared-key")));
+    WifiSecurity {
+        auth,
+        passphrase: pass,
+        source: format!("security profile '{name}'"),
+        path: format!("/interface/wireless/security-profiles/{}", st(p, ".id")),
+        keys: vec!["wpa2-pre-shared-key", "wpa-pre-shared-key"],
+    }
 }
 
 fn find_by_name<'a>(list: &'a [Value], name: &str) -> Option<&'a Value> {
@@ -568,7 +680,7 @@ fn standard_of(band: &str) -> String {
         .unwrap_or_default()
 }
 
-fn parse_wifi(it: &Value, channels: &[Value], configs: &[Value], radios: &[Value]) -> WifiIface {
+fn parse_wifi(it: &Value, channels: &[Value], configs: &[Value], radios: &[Value], secs: &[Value]) -> WifiIface {
     let name = st(it, "name");
     let channel_profile = find_by_name(channels, &st(it, "channel"));
     let config_profile = find_by_name(configs, &st(it, "configuration"));
@@ -623,10 +735,11 @@ fn parse_wifi(it: &Value, channels: &[Value], configs: &[Value], radios: &[Value
         disabled: is_true(&st(it, "disabled")),
         running: is_true(&st(it, "running")),
         master_interface: non_empty(st(it, "master-interface")),
+        security: wifi_security(it, config_profile, secs),
     }
 }
 
-fn parse_wireless(it: &Value) -> WifiIface {
+fn parse_wireless(it: &Value, profiles: &[Value]) -> WifiIface {
     let band_text = st(it, "band");
     let frequency = st(it, "frequency");
     let mut band = Band::from_text(&band_text);
@@ -648,6 +761,7 @@ fn parse_wireless(it: &Value) -> WifiIface {
         disabled: is_true(&st(it, "disabled")),
         running: is_true(&st(it, "running")),
         master_interface: non_empty(st(it, "master-interface")),
+        security: wireless_security(it, profiles),
     }
 }
 
@@ -1311,22 +1425,31 @@ mod tests {
     fn parses_new_wifi_with_profiles() {
         let iface = json!({".id":"*1","name":"wifi1","configuration":"cfg","channel.frequency":"",
                            "disabled":"false","running":"true"});
-        let cfg = json!({"name":"cfg","ssid":"Office","country":"Slovenia"});
+        let cfg = json!({"name":"cfg","ssid":"Office","country":"Slovenia","security":"sec1"});
+        let sec = json!({".id":"*3","name":"sec1","authentication-types":"wpa2-psk,wpa3-psk","passphrase":"secret123"});
         let radio = json!({"interface":"wifi1","bands":"5ghz-a,5ghz-n,5ghz-ac,5ghz-ax"});
-        let w = parse_wifi(&iface, &[], &[cfg], &[radio]);
+        let w = parse_wifi(&iface, &[], &[cfg], &[radio], &[sec]);
         assert_eq!(w.ssid, "Office");
         assert_eq!(w.country, "Slovenia");
         assert_eq!(w.band, Band::G5);
         assert_eq!((w.standard.as_str(), w.width.as_str(), w.mode.as_str()), ("ax", "auto", "ap"));
         assert!(!w.is_virtual());
         assert_eq!(w.band_label(), "5 GHz ax");
+        assert_eq!(w.security.auth, "wpa2-psk,wpa3-psk");
+        assert_eq!(w.security.passphrase.as_deref(), Some("secret123"));
+        assert_eq!(w.security.path, "/interface/wifi/security/*3");
+        assert!(valid_passphrase("12345678") && !valid_passphrase("short"));
     }
 
     #[test]
     fn parses_legacy_virtual() {
         let iface = json!({".id":"*5","name":"wlan2","master-interface":"wlan1","ssid":"Guest",
                            "band":"2ghz-b/g/n","security-profile":"guest"});
-        let w = parse_wireless(&iface);
+        let prof = json!({".id":"*2","name":"guest","mode":"dynamic-keys","authentication-types":"wpa2-psk","wpa2-pre-shared-key":"guestpass1"});
+        let w = parse_wireless(&iface, &[prof]);
+        assert_eq!(w.security.auth, "wpa2-psk");
+        assert_eq!(w.security.passphrase.as_deref(), Some("guestpass1"));
+        assert_eq!(w.security.path, "/interface/wireless/security-profiles/*2");
         assert!(w.is_virtual());
         assert_eq!(w.band, Band::G2);
         assert_eq!(w.standard, "b/g/n");
