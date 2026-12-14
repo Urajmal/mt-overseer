@@ -12,6 +12,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use crate::theme::{AMBER, BLUE, GREEN};
 use egui_extras::{Column, TableBuilder};
 
+mod basic;
+use basic::{BasicJob, FeedLine};
+
 /// How many routers are checked for updates at the same time.
 const PARALLEL_CHECKS: usize = 10;
 
@@ -26,6 +29,7 @@ const COUNTRIES: &[&str] = &[
 enum Tab {
     Overview,
     Wifi,
+    Basic,
 }
 
 const CONNECTIONS: &[&str] = &["WireGuard", "Public IP", "LAN", "Back To Home"];
@@ -67,6 +71,9 @@ enum Msg {
     BackedUp(Device, Result<BackupDone, String>),
     AppRelease(Result<Release, String>),
     AppInstalled(Result<(), String>),
+    Basic(Device, &'static str, Result<String, String>),
+    CloudDns(String, String),
+    BasicDone,
 }
 
 /// State of the app's own update check (the circle in the status bar).
@@ -182,6 +189,7 @@ enum Confirm {
     Secure(Device),
     InstallUpdate(Device, String),
     UpgradeFirmware(Device, String),
+    PushAll(Vec<Device>),
 }
 
 /// A RouterOS update or firmware upgrade started from the Updates window.
@@ -208,6 +216,7 @@ enum Action {
     SetWinboxPath,
     OpenSettings,
     DismissError,
+    Basic(Vec<Device>, Vec<BasicJob>),
 }
 
 pub struct OverseerApp {
@@ -247,6 +256,11 @@ pub struct OverseerApp {
     winbox_dialog: Option<String>,
     settings_open: bool,
     app_update: AppUpdate,
+    basic_feed: VecDeque<FeedLine>,
+    basic_running: usize,
+    cloud_dns: HashMap<String, String>,
+    basic_pass: String,
+    basic_show_pass: bool,
 }
 
 impl OverseerApp {
@@ -294,6 +308,11 @@ impl OverseerApp {
             winbox_dialog: None,
             settings_open: false,
             app_update: AppUpdate::Idle,
+            basic_feed: VecDeque::new(),
+            basic_running: 0,
+            cloud_dns: HashMap::new(),
+            basic_pass: secrets::get_password(secrets::BASIC_USER_KEY).ok().flatten().unwrap_or_default(),
+            basic_show_pass: false,
         };
         selfupdate::cleanup();
         if app.store.auto_update_check {
@@ -477,6 +496,14 @@ impl OverseerApp {
                     }
                 }
             }
+            Msg::Basic(d, what, r) => match r {
+                Ok(t) => self.feedback(format!("{}: {what}: {t}", d.name), false),
+                Err(e) => self.feedback(format!("{}: {what}: {e}", d.name), true),
+            },
+            Msg::CloudDns(id, name) => {
+                self.cloud_dns.insert(id, name);
+            }
+            Msg::BasicDone => self.basic_running = self.basic_running.saturating_sub(1),
             Msg::WifiApplied(d, r) => {
                 match &r {
                     Ok(lines) => self.log.add(&format!("{}: WiFi changed: {}", d.name, lines.join("; "))),
@@ -628,6 +655,7 @@ impl OverseerApp {
             Action::OpenLog => self.log_open = true,
             Action::Winbox(d) => self.open_winbox(&d),
             Action::OpenSettings => self.settings_open = true,
+            Action::Basic(devices, jobs) => self.run_basic(ctx, devices, jobs),
             Action::SetWinboxPath => {
                 let p = if self.store.winbox_path.is_empty() {
                     find_winbox().map(|p| p.display().to_string()).unwrap_or_default()
@@ -710,6 +738,10 @@ impl OverseerApp {
 
     fn confirmed(&mut self, ctx: &egui::Context, c: Confirm) {
         match c {
+            Confirm::PushAll(devices) => {
+                let jobs = self.all_jobs();
+                self.run_basic(ctx, devices, jobs);
+            }
             Confirm::Secure(device) => {
                 let what = if device.api { "API-SSL" } else { "HTTPS" };
                 self.status
@@ -762,6 +794,9 @@ impl OverseerApp {
             }
             if ui.button("⚙").on_hover_text("Settings, app updates and About").clicked() {
                 actions.push(Action::OpenSettings);
+            }
+            if ui.button("Exit").on_hover_text("Close MT Overseer (saves window layout)").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
         ui.add_space(4.0);
@@ -833,11 +868,13 @@ impl OverseerApp {
             ui.add_space(16.0);
             ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
             ui.selectable_value(&mut self.tab, Tab::Wifi, "WiFi");
+            ui.selectable_value(&mut self.tab, Tab::Basic, "Basic");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let has = !client.devices.is_empty();
                 let any = !chosen.is_empty();
                 let n = chosen.len();
                 match self.tab {
+                    Tab::Basic => {}
                     Tab::Overview => {
                         if ui.add_enabled(has, egui::Button::new("Test all")).clicked() {
                             actions.push(Action::Test(client.devices.clone()));
@@ -874,9 +911,16 @@ impl OverseerApp {
             return;
         }
 
+        if self.tab == Tab::Basic {
+            let all = client.devices.clone();
+            self.basic_tab(ui, &all, chosen, actions);
+            return;
+        }
+
         tinted_table(ui, "devices_scroll", |ui| match self.tab {
             Tab::Overview => self.overview_grid(ui, client, &cid, actions),
             Tab::Wifi => self.wifi_grid(ui, client, actions),
+            Tab::Basic => {}
         });
     }
 
@@ -1390,11 +1434,18 @@ impl OverseerApp {
                  It will be offline for a minute or two.",
                 d.name
             ),
+            Confirm::PushAll(devs) => format!(
+                "Push ALL Basic settings to {} device(s)?\n\n{}\n\n\
+NTP, Cloud, Logging, SI script + scheduler, user, RoMON, then the ticked IP services are disabled.",
+                devs.len(),
+                devs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
+            ),
         };
         let ok_label = match c {
             Confirm::Secure(_) => "Enable",
             Confirm::InstallUpdate(..) => "Install and reboot",
             Confirm::UpgradeFirmware(..) => "Upgrade and reboot",
+            Confirm::PushAll(_) => "Push all",
             _ => "Delete",
         };
         let mut yes = false;

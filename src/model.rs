@@ -133,6 +133,47 @@ pub struct Store {
     /// Check GitHub for a newer app version at start-up.
     #[serde(default = "yes")]
     pub auto_update_check: bool,
+    /// Values of the Basic tab.
+    #[serde(default)]
+    pub basic: BasicPreset,
+}
+
+/// Basic tab settings, remembered between runs. The preset user's password is kept in
+/// Windows Credential Manager (`secrets::BASIC_USER_KEY`), never here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BasicPreset {
+    pub ntp1: String,
+    pub ntp2: String,
+    pub cloud_enable: bool,
+    pub cloud_interval: String,
+    /// IP services to disable, with their tick state.
+    pub services: Vec<(String, bool)>,
+    pub log_lines: u32,
+    pub user_name: String,
+}
+
+impl Default for BasicPreset {
+    fn default() -> Self {
+        let svc = |n: &str, off: bool| (n.to_string(), off);
+        Self {
+            ntp1: "ntp1.arnes.si".into(),
+            ntp2: "ntp2.arnes.si".into(),
+            cloud_enable: true,
+            cloud_interval: "5m".into(),
+            services: vec![
+                svc("api", true),
+                svc("api-ssl", true),
+                svc("www", true),
+                svc("telnet", true),
+                svc("ftp", true),
+                svc("ssh", false),
+                svc("www-ssl", false),
+            ],
+            log_lines: 1000,
+            user_name: String::new(),
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -141,7 +182,7 @@ fn yes() -> bool {
 
 impl Default for Store {
     fn default() -> Self {
-        Store { clients: Vec::new(), winbox_path: String::new(), auto_update_check: true }
+        Store { clients: Vec::new(), winbox_path: String::new(), auto_update_check: true, basic: BasicPreset::default() }
     }
 }
 

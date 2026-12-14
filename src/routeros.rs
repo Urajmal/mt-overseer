@@ -1111,6 +1111,203 @@ impl RouterOs {
 }
 
 // ---------------------------------------------------------------------------
+// Basic configuration (Basic tab)
+// ---------------------------------------------------------------------------
+
+/// Name of the script (and its scheduler entry) that refreshes the Slovenian address list.
+pub const SI_SCRIPT_NAME: &str = "si_ipv4_update";
+
+/// Rebuilds firewall address list `si_ipv4` from plitw/ros-country-ips.
+pub const SI_SCRIPT: &str = "/ip firewall address-list remove [/ip firewall address-list find list=si_ipv4]
+/delay 10s;
+/tool fetch url=\"https://plitw.github.io/ros-country-ips/routeros_lists/si_ipv4.rsc\"
+/delay 10s;
+/import file-name=si_ipv4.rsc
+/delay 10s;
+/file remove si_ipv4.rsc";
+
+const SCRIPT_POLICY: &str = "ftp,read,write,policy,test";
+
+impl RouterOs {
+    fn major_version(&self) -> Result<u32, String> {
+        let r = one(self.get("/system/resource")?);
+        Ok(first_number(&st(&r, "version")).unwrap_or(7))
+    }
+
+    /// Finds an item of a list menu by a field value.
+    fn find_in(&self, menu: &str, key: &str, value: &str) -> Result<Option<Value>, String> {
+        let list = self.get(menu)?;
+        Ok(list.as_array().and_then(|a| a.iter().find(|x| st(x, key) == value).cloned()))
+    }
+
+    /// Adds an item, or updates the one whose `name` matches.
+    fn upsert_named(&self, menu: &str, name: &str, fields: Value) -> Result<&'static str, String> {
+        match self.find_in(menu, "name", name)? {
+            Some(item) => {
+                self.patch(&format!("{menu}/{}", st(&item, ".id")), fields)?;
+                Ok("updated")
+            }
+            None => {
+                let mut body = fields;
+                body["name"] = json!(name);
+                self.post(&format!("{menu}/add"), body)?;
+                Ok("added")
+            }
+        }
+    }
+
+    /// System > NTP Client: enable with the given servers (names allowed).
+    pub fn set_ntp(&self, servers: &[String]) -> Result<String, String> {
+        let list = servers.join(",");
+        if self.major_version()? >= 7 {
+            self.post("/system/ntp/client/set", json!({ "enabled": "yes", "servers": list }))?;
+        } else {
+            self.post("/system/ntp/client/set", json!({ "enabled": "yes", "server-dns-names": list }))?;
+        }
+        Ok(format!("NTP client enabled: {list}"))
+    }
+
+    /// System > NTP Client > Reset Freq Drift (RouterOS 7), then shows the sync status.
+    pub fn reset_ntp_drift(&self) -> Result<String, String> {
+        if self.major_version()? < 7 {
+            return Err("Reset drift is not available on RouterOS 6".into());
+        }
+        self.post("/system/ntp/client/reset-freq-drift", json!({}))?;
+        std::thread::sleep(Duration::from_secs(3));
+        let c = one(self.get("/system/ntp/client")?);
+        Ok(format!("drift reset; status {}", or_q(st(&c, "status"))))
+    }
+
+    /// IP > Cloud: DDNS on/off and update interval. Returns the DNS name when enabled.
+    pub fn set_cloud(&self, enable: bool, interval: &str) -> Result<String, String> {
+        if !enable {
+            self.post("/ip/cloud/set", json!({ "ddns-enabled": "no" }))?;
+            return Ok("Cloud DDNS disabled".into());
+        }
+        let mut note = String::new();
+        if let Err(e) =
+            self.post("/ip/cloud/set", json!({ "ddns-enabled": "yes", "ddns-update-interval": interval }))
+        {
+            // Older RouterOS has no ddns-update-interval.
+            self.post("/ip/cloud/set", json!({ "ddns-enabled": "yes" }))
+                .map_err(|_| format!("Cloud: {e}"))?;
+            note = format!(" (interval not set: {e})");
+        }
+        let _ = self.post("/ip/cloud/force-update", json!({}));
+        for _ in 0..8 {
+            let c = one(self.get("/ip/cloud")?);
+            let dns = st(&c, "dns-name");
+            if !dns.is_empty() {
+                return Ok(format!("Cloud DDNS enabled: {dns}{note}"));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        Ok(format!("Cloud DDNS enabled, DNS name not assigned yet{note}"))
+    }
+
+    /// Reads the Cloud DNS name (empty when not assigned).
+    pub fn cloud_dns_name(&self) -> Result<String, String> {
+        Ok(st(&one(self.get("/ip/cloud")?), "dns-name"))
+    }
+
+    /// IP > Services: disables the named services. `keep` (the service this app connects
+    /// over) is never disabled.
+    pub fn disable_services(&self, names: &[String], keep: &str) -> Result<String, String> {
+        let services = self.get("/ip/service")?;
+        let services = services.as_array().cloned().unwrap_or_default();
+        let (mut off, mut kept, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+        for n in names {
+            if n == keep {
+                kept.push(n.as_str());
+                continue;
+            }
+            match services.iter().find(|s| st(s, "name") == *n) {
+                Some(s) => {
+                    if !is_true(&st(s, "disabled")) {
+                        self.patch(&format!("/ip/service/{}", st(s, ".id")), json!({ "disabled": "true" }))?;
+                    }
+                    off.push(n.as_str());
+                }
+                None => missing.push(n.as_str()),
+            }
+        }
+        let mut msg = format!("Services disabled: {}", if off.is_empty() { "none".into() } else { off.join(", ") });
+        if !kept.is_empty() {
+            msg += &format!("; ⚠ {} left on (MT Overseer connects over it)", kept.join(", "));
+        }
+        if !missing.is_empty() {
+            msg += &format!("; not found: {}", missing.join(", "));
+        }
+        Ok(msg)
+    }
+
+    /// System > Logging: memory action keeps `lines` lines, and rules for
+    /// critical/info/error/warning → memory exist and are enabled.
+    pub fn set_logging(&self, lines: u32) -> Result<String, String> {
+        let action = self
+            .find_in("/system/logging/action", "name", "memory")?
+            .ok_or("logging action 'memory' not found")?;
+        self.patch(
+            &format!("/system/logging/action/{}", st(&action, ".id")),
+            json!({ "memory-lines": lines.to_string() }),
+        )?;
+        let rules = self.get("/system/logging")?;
+        let rules = rules.as_array().cloned().unwrap_or_default();
+        let mut changed = Vec::new();
+        for topic in ["critical", "info", "error", "warning"] {
+            let rule = rules
+                .iter()
+                .find(|r| st(r, "action") == "memory" && st(r, "topics").split(',').eq([topic]));
+            match rule {
+                Some(r) if is_true(&st(r, "disabled")) => {
+                    self.patch(&format!("/system/logging/{}", st(r, ".id")), json!({ "disabled": "false" }))?;
+                    changed.push(format!("{topic} enabled"));
+                }
+                Some(_) => {}
+                None => {
+                    self.post("/system/logging/add", json!({ "topics": topic, "action": "memory" }))?;
+                    changed.push(format!("{topic} added"));
+                }
+            }
+        }
+        let rules_note = if changed.is_empty() { "rules OK".to_string() } else { changed.join(", ") };
+        Ok(format!("Logging: memory {lines} lines; {rules_note}"))
+    }
+
+    /// System > Scripts + Scheduler: the Slovenian address-list script, run weekly at 03:00.
+    pub fn set_si_script(&self) -> Result<String, String> {
+        let s = self.upsert_named(
+            "/system/script",
+            SI_SCRIPT_NAME,
+            json!({ "source": SI_SCRIPT, "policy": SCRIPT_POLICY }),
+        )?;
+        let sch = self.upsert_named(
+            "/system/scheduler",
+            SI_SCRIPT_NAME,
+            json!({
+                "start-time": "03:00:00",
+                "interval": "7d",
+                "on-event": format!("/system script run {SI_SCRIPT_NAME}"),
+                "policy": SCRIPT_POLICY,
+            }),
+        )?;
+        Ok(format!("Script {SI_SCRIPT_NAME} {s}; scheduler {sch} (weekly, 03:00)"))
+    }
+
+    /// System > Users: adds the user (group full) or resets its password and group.
+    pub fn set_user(&self, name: &str, password: &str) -> Result<String, String> {
+        let r = self.upsert_named("/user", name, json!({ "group": "full", "password": password }))?;
+        Ok(format!("User {name} {r} (group full)"))
+    }
+
+    /// Tools > RoMON: enabled.
+    pub fn enable_romon(&self) -> Result<String, String> {
+        self.post("/tool/romon/set", json!({ "enabled": "yes" }))?;
+        Ok("RoMON enabled".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 

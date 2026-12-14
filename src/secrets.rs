@@ -26,3 +26,6 @@ pub fn delete_password(device_id: &str) {
         let _ = e.delete_credential();
     }
 }
+
+/// Credential Manager key of the Basic tab's preset user password.
+pub const BASIC_USER_KEY: &str = "basic-preset-user";
