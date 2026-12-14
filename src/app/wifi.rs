@@ -4,7 +4,7 @@
 use super::basic::{feedback_box, push_feed};
 use super::{resizable_table, tinted_table, Action, ApplyState, Msg, OverseerApp, COUNTRIES};
 use crate::model::Device;
-use crate::routeros::{valid_passphrase, WifiEdit, WifiIface};
+use crate::routeros::{valid_passphrase, LteInfo, WifiEdit, WifiIface};
 use crate::theme::{AMBER, GREEN};
 use eframe::egui::{self, RichText, TextEdit};
 use egui_extras::Column;
@@ -90,10 +90,21 @@ impl OverseerApp {
         }
     }
 
-    pub(super) fn wifi_read_done(&mut self, d: Device, r: Result<Vec<WifiIface>, String>) {
+    pub(super) fn wifi_read_done(&mut self, d: Device, r: Result<(Vec<WifiIface>, Vec<LteInfo>), String>) {
+        self.lte.remove(&d.id);
         let s = match r {
-            Ok(list) => {
-                self.wifi_feedback(format!("{}: read {} WiFi interface(s)", d.name, list.len()), false);
+            Ok((list, lte)) => {
+                let mut text = format!("{}: read {} WiFi interface(s)", d.name, list.len());
+                if !lte.is_empty() {
+                    text += &format!(", {} LTE", lte.len());
+                }
+                self.wifi_feedback(text, false);
+                for l in lte.iter().filter_map(|l| l.error.as_ref().map(|e| (&l.name, e))) {
+                    self.wifi_feedback(format!("{}: {} monitor failed: {}", d.name, l.0, l.1), true);
+                }
+                if !lte.is_empty() {
+                    self.lte.insert(d.id.clone(), lte);
+                }
                 WifiState::Loaded(list.into_iter().map(WifiRow::new).collect())
             }
             Err(e) => {
@@ -189,7 +200,16 @@ impl OverseerApp {
         let table_h = (ui.available_height() - FEED_H - ui.spacing().interact_size.y - 30.0).max(120.0);
         let (selected, wifi) = (&self.selected_devices, &mut self.wifi);
         ui.allocate_ui(egui::vec2(ui.available_width(), table_h), |ui| {
-            tinted_table(ui, "wifi_scroll", |ui| wifi_table(ui, devices, selected, wifi, actions));
+            let lte = &self.lte;
+            tinted_table(ui, "wifi_scroll", |ui| {
+                wifi_table(ui, devices, selected, wifi, actions);
+                if devices.iter().any(|d| lte.contains_key(&d.id)) {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("LTE").strong());
+                    ui.add_space(4.0);
+                    lte_table(ui, devices, lte);
+                }
+            });
         });
 
         let busy = devices
@@ -418,10 +438,6 @@ fn wifi_table(
                             if ui.small_button("Passphrase").on_hover_text("Show or change the passphrase").clicked() {
                                 actions.push(Action::OpenPass(d.clone(), w.iface.clone()));
                             }
-                            match &w.iface.security.passphrase {
-                                Some(p) => ui.monospace("•".repeat(p.chars().count().min(12))),
-                                None => ui.weak("—"),
-                            };
                         });
                         row.col(|ui| {
                             ui.checkbox(&mut w.enabled, "")
@@ -451,6 +467,65 @@ fn wifi_table(
                                 actions.push(Action::PushWifi(d.clone(), w.iface.clone(), edit));
                             }
                             push_status(ui, &w.push, changed);
+                        });
+                    });
+                }
+            }
+        });
+}
+
+/// LTE interfaces of the listed devices: read-only values from `monitor once`.
+fn lte_table(ui: &mut egui::Ui, devices: &[Device], lte: &HashMap<String, Vec<LteInfo>>) {
+    const ROW_H: f32 = 26.0;
+    let mut table = resizable_table(ui, "lte_table");
+    for w in [160.0, 100.0, 200.0, 130.0, 100.0, 100.0, 60.0] {
+        table = table.column(Column::initial(w).at_least(40.0).clip(true));
+    }
+    table
+        .column(Column::remainder().at_least(90.0))
+        .header(ROW_H, |mut r| {
+            for h in ["Device", "Interface", "Primary band", "Session uptime", "RSSI", "RSRQ", "RI", "State"] {
+                r.col(|ui| {
+                    ui.strong(h);
+                });
+            }
+        })
+        .body(|mut body| {
+            for d in devices {
+                let Some(list) = lte.get(&d.id) else { continue };
+                for (i, l) in list.iter().enumerate() {
+                    body.row(ROW_H, |mut row| {
+                        row.col(|ui| {
+                            if i == 0 {
+                                ui.label(RichText::new(&d.name).family(egui::FontFamily::Name("semibold".into())));
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(&l.name);
+                        });
+                        row.col(|ui| {
+                            // "B3@20Mhz earfcn: 1300 phy-cellid: 251": the band part, the rest on hover.
+                            let short = l.primary_band.split(" earfcn").next().unwrap_or("");
+                            let r = ui.label(if short.is_empty() { "—" } else { short });
+                            if !l.primary_band.is_empty() {
+                                r.on_hover_text(&l.primary_band);
+                            }
+                        });
+                        for v in [&l.session_uptime, &l.rssi, &l.rsrq, &l.ri] {
+                            row.col(|ui| {
+                                ui.label(if v.is_empty() { "—" } else { v.as_str() });
+                            });
+                        }
+                        row.col(|ui| {
+                            if let Some(e) = &l.error {
+                                ui.colored_label(ui.visuals().error_fg_color, "●").on_hover_text(e.as_str());
+                            } else if l.disabled {
+                                ui.weak("disabled");
+                            } else if l.running {
+                                ui.colored_label(GREEN, "● running");
+                            } else {
+                                ui.colored_label(AMBER, "● not running");
+                            }
                         });
                     });
                 }

@@ -2,7 +2,7 @@
 
 use crate::log::Log;
 use crate::model::{now_secs, BackupRecord, Client, Device, Proto, Store, UpdateCache, UpdateCheck};
-use crate::routeros::{DeviceInfo, RouterOs, UpdateInfo, WifiEdit, WifiIface};
+use crate::routeros::{DeviceInfo, LteInfo, RouterOs, UpdateInfo, WifiEdit, WifiIface};
 use crate::secrets;
 use crate::selfupdate::{self, Release};
 use eframe::egui::{self, Align2, Color32, RichText, TextEdit};
@@ -59,7 +59,7 @@ struct BackupDone {
 /// Results coming back from background worker threads.
 enum Msg {
     Info(Device, Result<DeviceInfo, String>),
-    Wifi(Device, Result<Vec<WifiIface>, String>),
+    Wifi(Device, Result<(Vec<WifiIface>, Vec<LteInfo>), String>),
     /// Device, interface name, the change sent, result.
     WifiPushed(Device, String, WifiEdit, Result<String, String>),
     /// Device, interface name, the new passphrase, result.
@@ -144,6 +144,8 @@ pub struct OverseerApp {
     tab: Tab,
     status: HashMap<String, Status>,
     wifi: HashMap<String, WifiState>,
+    /// LTE interfaces per device, read together with WiFi.
+    lte: HashMap<String, Vec<LteInfo>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     new_client_name: String,
@@ -201,6 +203,7 @@ impl OverseerApp {
             tab: Tab::Overview,
             status: HashMap::new(),
             wifi: HashMap::new(),
+            lte: HashMap::new(),
             tx,
             rx,
             new_client_name: String::new(),
@@ -293,7 +296,7 @@ impl OverseerApp {
     fn read_wifi(&mut self, ctx: &egui::Context, devices: Vec<Device>) {
         for d in devices {
             self.wifi.insert(d.id.clone(), WifiState::Loading);
-            self.run(ctx, d, |ros| ros.wifi_interfaces(), Msg::Wifi);
+            self.run(ctx, d, |ros| Ok((ros.wifi_interfaces()?, ros.lte_status()?)), Msg::Wifi);
         }
     }
 
@@ -494,6 +497,7 @@ impl OverseerApp {
         let ed = self.editor.take().expect("editor is open");
         self.status.remove(&ed.device.id);
         self.wifi.remove(&ed.device.id);
+        self.lte.remove(&ed.device.id);
         if let Some(client) = self.client_mut(&ed.client_id) {
             match client.devices.iter_mut().find(|d| d.id == ed.device.id) {
                 Some(existing) => *existing = ed.device,
@@ -523,6 +527,7 @@ impl OverseerApp {
             for d in &old.devices {
                 self.status.remove(&d.id);
                 self.wifi.remove(&d.id);
+                self.lte.remove(&d.id);
             }
         }
         self.connected = None;
@@ -700,6 +705,7 @@ impl OverseerApp {
                         secrets::delete_password(&d.id);
                         self.status.remove(&d.id);
                         self.wifi.remove(&d.id);
+                        self.lte.remove(&d.id);
                     }
                     if self.selected_client.as_deref() == Some(id.as_str()) {
                         let first = self.store.clients.first().map(|c| c.id.clone());
@@ -714,6 +720,7 @@ impl OverseerApp {
                     secrets::delete_password(&device_id);
                     self.status.remove(&device_id);
                     self.wifi.remove(&device_id);
+                    self.lte.remove(&device_id);
                     self.selected_devices.remove(&device_id);
                     self.save();
                 }

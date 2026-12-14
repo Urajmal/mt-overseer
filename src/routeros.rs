@@ -112,6 +112,10 @@ impl RouterOs {
         let to_obj = |a: api::Attrs| Value::Object(a.into_iter().map(|(k, v)| (k, Value::String(v))).collect());
         match conn.run(&command, &attrs) {
             Ok(r) if method == Method::GET => Ok(Value::Array(r.items.into_iter().map(to_obj).collect())),
+            // Commands such as `monitor once` answer in `!re` sentences.
+            Ok(r) if r.done.is_empty() && !r.items.is_empty() => {
+                Ok(Value::Array(r.items.into_iter().map(to_obj).collect()))
+            }
             Ok(r) => Ok(to_obj(r.done)),
             Err(ApiErr::Trap(m)) => Err(ApiError {
                 status: Some(400),
@@ -518,7 +522,7 @@ pub struct WifiEdit {
 }
 
 impl RouterOs {
-    /// All WiFi interfaces from whichever WiFi package(s) the router has.
+    /// All WiFi interfaces from whichever WiFi package(s) the router has. Empty when it has none.
     pub fn wifi_interfaces(&self) -> Result<Vec<WifiIface>, String> {
         let mut out = Vec::new();
 
@@ -550,9 +554,6 @@ impl RouterOs {
             }
         }
 
-        if new_pkg.is_none() && legacy.is_none() {
-            return Err("No WiFi on this device (neither the wifi nor the wireless package)".into());
-        }
         Ok(out)
     }
 
@@ -762,6 +763,66 @@ fn parse_wireless(it: &Value, profiles: &[Value]) -> WifiIface {
         running: is_true(&st(it, "running")),
         master_interface: non_empty(st(it, "master-interface")),
         security: wireless_security(it, profiles),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LTE (read only)
+// ---------------------------------------------------------------------------
+
+/// One LTE interface and its `monitor once` values, as the router shows them.
+#[derive(Clone, Debug, Default)]
+pub struct LteInfo {
+    pub name: String,
+    /// e.g. `B3@20Mhz earfcn: 1300 phy-cellid: 251`.
+    pub primary_band: String,
+    pub session_uptime: String,
+    pub rssi: String,
+    pub rsrq: String,
+    pub ri: String,
+    pub disabled: bool,
+    pub running: bool,
+    /// Set when `monitor` failed.
+    pub error: Option<String>,
+}
+
+impl RouterOs {
+    /// LTE interfaces with their signal values. Empty when the router has none.
+    pub fn lte_status(&self) -> Result<Vec<LteInfo>, String> {
+        let Some(items) = self.list_optional("/interface/lte")? else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        for it in &items {
+            let mut l = LteInfo {
+                name: st(it, "name"),
+                disabled: is_true(&st(it, "disabled")),
+                running: is_true(&st(it, "running")),
+                ..Default::default()
+            };
+            if !l.disabled {
+                match self.post("/interface/lte/monitor", json!({ "numbers": l.name, "once": "" })) {
+                    Ok(v) => {
+                        let m = one(v);
+                        l.primary_band = st(&m, "primary-band");
+                        l.session_uptime = st(&m, "session-uptime");
+                        l.rssi = with_unit(st(&m, "rssi"), "dBm");
+                        l.rsrq = with_unit(st(&m, "rsrq"), "dB");
+                        l.ri = st(&m, "ri");
+                    }
+                    Err(e) => l.error = Some(e),
+                }
+            }
+            out.push(l);
+        }
+        Ok(out)
+    }
+}
+
+/// Adds the unit when the router gave a bare number (`-67` → `-67 dBm`).
+fn with_unit(v: String, unit: &str) -> String {
+    if v.parse::<f64>().is_ok() {
+        format!("{v} {unit}")
+    } else {
+        v
     }
 }
 
