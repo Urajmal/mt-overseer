@@ -30,6 +30,7 @@ Repo: github.com/Urajmal/mt-overseer (**public**, MIT license in `LICENSE`), bra
 
 ## egui 0.38 notes (the API changed recently)
 - Overview and Updates tables are `egui_extras::TableBuilder` via `resizable_table()` (resizable columns, `vscroll(false)` inside `tinted_table`'s ScrollArea). Column widths and the window size/position persist through eframe `persistence` (`persist_window`, app_id `mt-overseer`; egui_extras `serde` feature). The WiFi tab is the same kind of table (`wifi_table()`, a free function so it can borrow `self.wifi` mutably).
+- A table inside an `egui::Window` loses its saved widths: the window's first frame is an invisible sizing pass in which clipped columns shrink to their content. `updates_window` skips the table when `ui.is_sizing_pass()` (just allocates space); do the same for any new table in a window.
 - `eframe::App::ui(&mut self, ui, frame)` replaces `update`. Panels are `egui::Panel::left/right/top/bottom(...).show(root_ui, ..)`, and side width is set with `default_size`/`size_range`.
 - Close menus with `ui.close()`.
 - In a side panel, don't use a bare `ui.with_layout(right_to_left)`: it takes the full height. Use `allocate_ui_with_layout(vec2(w, row_h), ...)`. Never size a widget wider than `available_width()`, or the panel grows on every frame.

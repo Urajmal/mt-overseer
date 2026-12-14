@@ -1681,6 +1681,13 @@ impl OverseerApp {
                 ui.weak("Check only reads versions. RSC / BACKUP save a backup on the router and, on RouterOS 7.13+, download it to Documents\\MT Overseer Backups. Install / Firmware ask first, then reboot the router.");
                 ui.separator();
 
+                // A window's first frame is an invisible sizing pass, in which the table
+                // shrinks clipped columns to their content and so loses the saved widths.
+                // Skip the table in that pass; the window has a default size anyway.
+                if ui.is_sizing_pass() {
+                    ui.allocate_space(egui::vec2(ui.available_width().min(1000.0), 400.0));
+                    return;
+                }
                 tinted_table(ui, "updates_scroll", |ui| {
                     const ROW_H: f32 = 30.0;
                     let mut table = resizable_table(ui, "updates_table");
