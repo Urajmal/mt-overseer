@@ -50,7 +50,7 @@ Done:
 
 - **Settings** window (⚙ next to Updates, or the version circle bottom-left): About (author, source link, license), app updates (status circle: green up to date / orange available / blue installed, restart needed / grey not checked or failed; Check now, Download and install, Restart now, "Check at start-up" = `Store.auto_update_check`), Winbox path, data locations.
 - User manual: `docs/manual.html` → `docs/MT-Overseer-Manual.pdf` (render with headless Edge: `msedge --headless=new --no-pdf-header-footer --print-to-pdf=<out> file:///<html>`), plus `docs/MT-Overseer.nfo` (ASCII). Keep both in step with features (currently describe v0.3.0, incl. resizable columns and remembered layout). After changing them, re-render the PDF and attach both to the latest release: `gh release upload vX.Y.Z docs\MT-Overseer-Manual.pdf docs\MT-Overseer.nfo --clobber`.
-- Releases published: v0.2.0 (first public), v0.3.0 (latest: theme, fonts, resizable columns, window memory).
+- Releases published: v0.2.0 (first public), v0.3.0 (theme, fonts, resizable columns, window memory), v0.3.1 (latest: static C runtime via `.cargo/config.toml`, so no VC++ Redistributable is needed).
 - Releasing an app update: bump `version` in Cargo.toml, build, then `gh release create vX.Y.Z target\release\mt-overseer.exe --title vX.Y.Z --notes "..."` (asset name must be `mt-overseer.exe`).
 
 Next (agreed plan):

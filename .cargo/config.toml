@@ -1,0 +1,3 @@
+# Static C runtime so mt-overseer.exe runs without the Visual C++ Redistributable (MSVC only).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
