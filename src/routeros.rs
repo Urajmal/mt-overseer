@@ -554,6 +554,7 @@ impl RouterOs {
             }
         }
 
+        inherit_from_master(&mut out);
         Ok(out)
     }
 
@@ -661,6 +662,23 @@ fn wireless_security(it: &Value, profiles: &[Value]) -> WifiSecurity {
         source: format!("security profile '{name}'"),
         path: format!("/interface/wireless/security-profiles/{}", st(p, ".id")),
         keys: vec!["wpa2-pre-shared-key", "wpa-pre-shared-key"],
+    }
+}
+
+/// Virtual interfaces share the master's radio: show its band and standard, and its
+/// running state (a disabled virtual interface stays disabled).
+fn inherit_from_master(list: &mut [WifiIface]) {
+    let masters: Vec<(String, WifiPkg, Band, String, bool)> = list
+        .iter()
+        .map(|w| (w.name.clone(), w.pkg, w.band, w.standard.clone(), w.running && !w.disabled))
+        .collect();
+    for w in list.iter_mut() {
+        let Some(m) = w.master_interface.as_deref() else { continue };
+        if let Some((_, _, band, standard, running)) = masters.iter().find(|x| x.0 == m && x.1 == w.pkg) {
+            w.band = *band;
+            w.standard = standard.clone();
+            w.running = *running && !w.disabled;
+        }
     }
 }
 
@@ -1511,6 +1529,11 @@ mod tests {
         assert_eq!(w.security.auth, "wpa2-psk");
         assert_eq!(w.security.passphrase.as_deref(), Some("guestpass1"));
         assert_eq!(w.security.path, "/interface/wireless/security-profiles/*2");
+        let master = json!({".id":"*1","name":"wlan1","band":"5ghz-a/n/ac","running":"true","security-profile":"guest"});
+        let virt = json!({".id":"*6","name":"wlan3","master-interface":"wlan1","running":"false"});
+        let mut list = vec![parse_wireless(&master, &[]), parse_wireless(&virt, &[])];
+        inherit_from_master(&mut list);
+        assert_eq!((list[1].band, list[1].standard.as_str(), list[1].running), (Band::G5, "a/n/ac", true));
         assert!(w.is_virtual());
         assert_eq!(w.band, Band::G2);
         assert_eq!(w.standard, "b/g/n");
