@@ -7,7 +7,6 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -399,12 +398,6 @@ pub enum WifiPkg {
 }
 
 impl WifiPkg {
-    pub fn label(self) -> &'static str {
-        match self {
-            WifiPkg::Wifi => "wifi",
-            WifiPkg::Wireless => "wireless",
-        }
-    }
     fn path(self) -> &'static str {
         match self {
             WifiPkg::Wifi => "/interface/wifi",
@@ -459,52 +452,39 @@ pub struct WifiIface {
     pub name: String,
     pub pkg: WifiPkg,
     pub band: Band,
+    /// WiFi standard from the band name, e.g. `ax`, `be` or `a/n/ac`.
+    pub standard: String,
+    pub width: String,
+    /// ap, station, ... (wifi) or ap-bridge, station, ... (wireless).
+    pub mode: String,
     pub ssid: String,
-    pub frequency: String,
     pub country: String,
     pub disabled: bool,
     pub running: bool,
     /// Set for virtual interfaces (guest networks etc.).
     pub master_interface: Option<String>,
-    /// Legacy only: the security profile holding the passkey.
-    security_profile: String,
-    /// wifi only: whether any authentication type is configured (inline or via profile).
-    has_auth: bool,
 }
 
 impl WifiIface {
     pub fn is_virtual(&self) -> bool {
         self.master_interface.is_some()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Freq {
-    /// wifi: remove the per-interface frequency; wireless: `frequency=auto`.
-    Auto,
-    Mhz(u32),
-}
-
-/// A bulk change. `None` fields are left as they are on the router.
-#[derive(Clone, Debug, Default)]
-pub struct WifiChange {
-    pub ssid: Option<String>,
-    pub passkey: Option<String>,
-    pub country: Option<String>,
-    pub freq_2g: Option<Freq>,
-    pub freq_5g: Option<Freq>,
-    /// Also change SSID and passkey on virtual interfaces (guest networks).
-    pub include_virtual: bool,
-}
-
-impl WifiChange {
-    fn freq_for(&self, band: Band) -> Option<Freq> {
-        match band {
-            Band::G2 => self.freq_2g,
-            Band::G5 => self.freq_5g,
-            _ => None,
+    /// "5 GHz ax", or just the band when the standard is unknown.
+    pub fn band_label(&self) -> String {
+        if self.standard.is_empty() {
+            self.band.label().to_string()
+        } else {
+            format!("{} {}", self.band.label(), self.standard)
         }
     }
+}
+
+/// A change to one interface. `None` fields are left as they are on the router.
+#[derive(Clone, Debug, Default)]
+pub struct WifiEdit {
+    pub ssid: Option<String>,
+    pub country: Option<String>,
+    pub disabled: Option<bool>,
 }
 
 impl RouterOs {
@@ -521,10 +501,9 @@ impl RouterOs {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            let securities = self.list_optional("/interface/wifi/security").ok().flatten().unwrap_or_default();
             let radios = self.list_optional("/interface/wifi/radio").ok().flatten().unwrap_or_default();
             for it in items {
-                out.push(parse_wifi(it, &channels, &configs, &securities, &radios));
+                out.push(parse_wifi(it, &channels, &configs, &radios));
             }
         }
 
@@ -541,160 +520,34 @@ impl RouterOs {
         Ok(out)
     }
 
-    /// Applies `change` to every matching interface. Returns one line per changed interface.
-    pub fn apply_wifi(&self, change: &WifiChange) -> Result<Vec<String>, String> {
-        let ifaces = self.wifi_interfaces()?;
-        let mut done = Vec::new();
-        let mut errors = Vec::new();
-        let mut profiles_done = HashSet::new();
-
-        for iface in &ifaces {
-            if iface.is_virtual() && !change.include_virtual {
-                continue;
-            }
-            let result = match iface.pkg {
-                WifiPkg::Wifi => self.apply_new(iface, change),
-                WifiPkg::Wireless => self.apply_legacy(iface, change, &mut profiles_done),
-            };
-            match result {
-                Ok(what) if what.is_empty() => {}
-                Ok(what) => done.push(format!("{}: {}", iface.name, what.join(", "))),
-                Err(e) => errors.push(format!("{}: {e}", iface.name)),
-            }
-        }
-
-        if !errors.is_empty() {
-            let mut msg = errors.join("; ");
-            if !done.is_empty() {
-                msg.push_str(&format!(" (changed: {})", done.join("; ")));
-            }
-            return Err(msg);
-        }
-        if done.is_empty() {
-            done.push("Nothing to change".into());
-        }
-        Ok(done)
-    }
-
-    fn apply_new(&self, iface: &WifiIface, ch: &WifiChange) -> Result<Vec<String>, String> {
-        let mut body = Map::new();
-        let mut unset = Vec::new();
-        let mut what = Vec::new();
-
-        if let Some(ssid) = &ch.ssid {
-            body.insert("configuration.ssid".into(), json!(ssid));
-            what.push("SSID".to_string());
-        }
-        if let Some(key) = &ch.passkey {
-            body.insert("security.passphrase".into(), json!(key));
-            if !iface.has_auth {
-                // An open network: turn on WPA2/WPA3 so the passkey takes effect.
-                body.insert("security.authentication-types".into(), json!("wpa2-psk,wpa3-psk"));
-            }
-            what.push("passkey".to_string());
-        }
-        // Virtual interfaces always follow their master's radio settings.
-        if !iface.is_virtual() {
-            if let Some(country) = &ch.country {
-                body.insert("configuration.country".into(), json!(country));
-                what.push("country".to_string());
-            }
-            match ch.freq_for(iface.band) {
-                Some(Freq::Mhz(m)) => {
-                    body.insert("channel.frequency".into(), json!(m.to_string()));
-                    what.push(format!("frequency {m}"));
-                }
-                Some(Freq::Auto) => {
-                    unset.push("channel.frequency");
-                    what.push("frequency auto".to_string());
-                }
-                None if iface.band == Band::Unknown && (ch.freq_2g.is_some() || ch.freq_5g.is_some()) => {
-                    what.push("frequency skipped (band unknown)".to_string());
-                }
-                None => {}
-            }
-        }
-
-        let item = format!("{}/{}", iface.pkg.path(), iface.id);
-        if !body.is_empty() {
-            self.patch(&item, Value::Object(body))?;
-        }
-        for prop in unset {
-            self.post(
-                &format!("{}/unset", iface.pkg.path()),
-                json!({ "numbers": iface.id, "value-name": prop }),
-            )?;
-        }
-        Ok(what)
-    }
-
-    fn apply_legacy(
-        &self,
-        iface: &WifiIface,
-        ch: &WifiChange,
-        profiles_done: &mut HashSet<String>,
-    ) -> Result<Vec<String>, String> {
+    /// Changes SSID, country and/or enabled state of one interface. Returns what was changed.
+    pub fn set_wifi_iface(&self, iface: &WifiIface, edit: &WifiEdit) -> Result<String, String> {
+        let new = iface.pkg == WifiPkg::Wifi;
         let mut body = Map::new();
         let mut what = Vec::new();
-
-        if let Some(ssid) = &ch.ssid {
-            body.insert("ssid".into(), json!(ssid));
-            what.push("SSID".to_string());
+        if let Some(ssid) = &edit.ssid {
+            body.insert(if new { "configuration.ssid" } else { "ssid" }.into(), json!(ssid));
+            what.push(format!("SSID '{ssid}'"));
         }
-        if !iface.is_virtual() {
-            if let Some(country) = &ch.country {
-                // The wireless package uses lower-case country names.
-                body.insert("country".into(), json!(country.to_lowercase()));
-                what.push("country".to_string());
-            }
-            match ch.freq_for(iface.band) {
-                Some(Freq::Mhz(m)) => {
-                    body.insert("frequency".into(), json!(m.to_string()));
-                    what.push(format!("frequency {m}"));
-                }
-                Some(Freq::Auto) => {
-                    body.insert("frequency".into(), json!("auto"));
-                    what.push("frequency auto".to_string());
-                }
-                None => {}
-            }
-        }
-        if !body.is_empty() {
-            self.patch(&format!("{}/{}", iface.pkg.path(), iface.id), Value::Object(body))?;
-        }
-
-        if let Some(key) = &ch.passkey {
-            let profile = &iface.security_profile;
-            if profile.is_empty() {
-                return Err("no security profile assigned".into());
-            }
-            // Several interfaces can share a profile; update each profile once.
-            if profiles_done.insert(profile.clone()) {
-                let profiles = self.get("/interface/wireless/security-profiles")?;
-                let p = profiles
-                    .as_array()
-                    .and_then(|a| a.iter().find(|p| st(p, "name") == *profile))
-                    .ok_or_else(|| format!("security profile '{profile}' not found"))?;
-                let auth = st(p, "authentication-types");
-                let mut b = Map::new();
-                b.insert("mode".into(), json!("dynamic-keys"));
-                b.insert("wpa2-pre-shared-key".into(), json!(key));
-                if !auth.contains("psk") {
-                    b.insert("authentication-types".into(), json!("wpa2-psk"));
-                }
-                if auth.contains("wpa-psk") {
-                    b.insert("wpa-pre-shared-key".into(), json!(key));
-                }
-                self.patch(
-                    &format!("/interface/wireless/security-profiles/{}", st(p, ".id")),
-                    Value::Object(b),
-                )?;
-                what.push(format!("passkey (profile '{profile}')"));
+        if let Some(country) = &edit.country {
+            // The wireless package uses lower-case country names.
+            let (key, value) = if new {
+                ("configuration.country", country.clone())
             } else {
-                what.push(format!("passkey (shared profile '{profile}')"));
-            }
+                ("country", country.to_lowercase())
+            };
+            body.insert(key.into(), json!(value));
+            what.push(format!("country {country}"));
         }
-        Ok(what)
+        if let Some(d) = edit.disabled {
+            body.insert("disabled".into(), json!(if d { "yes" } else { "no" }));
+            what.push(if d { "disabled" } else { "enabled" }.to_string());
+        }
+        if body.is_empty() {
+            return Ok("Nothing to change".into());
+        }
+        self.patch(&format!("{}/{}", iface.pkg.path(), iface.id), Value::Object(body))?;
+        Ok(what.join(", "))
     }
 }
 
@@ -705,11 +558,20 @@ fn find_by_name<'a>(list: &'a [Value], name: &str) -> Option<&'a Value> {
     list.iter().find(|v| st(v, "name") == name)
 }
 
-fn parse_wifi(it: &Value, channels: &[Value], configs: &[Value], securities: &[Value], radios: &[Value]) -> WifiIface {
+/// The standard part of a band name: `5ghz-ax` → `ax`, `2ghz-b/g/n` → `b/g/n`.
+/// For a list such as `5ghz-a,5ghz-n,5ghz-ac,5ghz-ax` the last (newest) one.
+fn standard_of(band: &str) -> String {
+    band.split(',')
+        .last()
+        .and_then(|b| b.trim().split_once('-'))
+        .map(|(_, s)| s.to_string())
+        .unwrap_or_default()
+}
+
+fn parse_wifi(it: &Value, channels: &[Value], configs: &[Value], radios: &[Value]) -> WifiIface {
     let name = st(it, "name");
     let channel_profile = find_by_name(channels, &st(it, "channel"));
     let config_profile = find_by_name(configs, &st(it, "configuration"));
-    let security_profile = find_by_name(securities, &st(it, "security"));
 
     // Inline value first, then the referenced profile.
     let inherit = |key: &str, profile: Option<&Value>, profile_key: &str| {
@@ -721,24 +583,31 @@ fn parse_wifi(it: &Value, channels: &[Value], configs: &[Value], securities: &[V
         }
     };
     let frequency = inherit("channel.frequency", channel_profile, "frequency");
+    let band_text = inherit("channel.band", channel_profile, "band");
+    let width = inherit("channel.width", channel_profile, "width");
+    let mode = inherit("configuration.mode", config_profile, "mode");
     let ssid = inherit("configuration.ssid", config_profile, "ssid");
     let country = inherit("configuration.country", config_profile, "country");
-    let auth = inherit("security.authentication-types", security_profile, "authentication-types");
 
-    let mut band = Band::from_text(&inherit("channel.band", channel_profile, "band"));
+    let radio_mac = st(it, "radio-mac");
+    let radio_bands = radios
+        .iter()
+        .find(|r| st(r, "interface") == name || (!radio_mac.is_empty() && st(r, "radio-mac") == radio_mac))
+        .map(|r| st(r, "bands"))
+        .unwrap_or_default();
+
+    let mut band = Band::from_text(&band_text);
     if band == Band::Unknown {
         if let Some(m) = first_number(&frequency) {
             band = Band::from_mhz(m);
         }
     }
     if band == Band::Unknown {
-        let radio_mac = st(it, "radio-mac");
-        let radio = radios
-            .iter()
-            .find(|r| st(r, "interface") == name || (!radio_mac.is_empty() && st(r, "radio-mac") == radio_mac));
-        if let Some(r) = radio {
-            band = Band::from_text(&st(r, "bands"));
-        }
+        band = Band::from_text(&radio_bands);
+    }
+    let mut standard = standard_of(&band_text);
+    if standard.is_empty() {
+        standard = standard_of(&radio_bands);
     }
 
     WifiIface {
@@ -746,14 +615,14 @@ fn parse_wifi(it: &Value, channels: &[Value], configs: &[Value], securities: &[V
         name,
         pkg: WifiPkg::Wifi,
         band,
+        standard,
+        width: if width.is_empty() { "auto".into() } else { width },
+        mode: if mode.is_empty() { "ap".into() } else { mode },
         ssid,
-        frequency: if frequency.is_empty() { "auto".into() } else { frequency },
         country,
-        disabled: st(it, "disabled") == "true",
-        running: st(it, "running") == "true",
+        disabled: is_true(&st(it, "disabled")),
+        running: is_true(&st(it, "running")),
         master_interface: non_empty(st(it, "master-interface")),
-        security_profile: String::new(),
-        has_auth: !auth.is_empty(),
     }
 }
 
@@ -771,17 +640,16 @@ fn parse_wireless(it: &Value) -> WifiIface {
         name: st(it, "name"),
         pkg: WifiPkg::Wireless,
         band,
+        standard: standard_of(&band_text),
+        width: st(it, "channel-width"),
+        mode: st(it, "mode"),
         ssid: st(it, "ssid"),
-        frequency,
         country: st(it, "country"),
-        disabled: st(it, "disabled") == "true",
-        running: st(it, "running") == "true",
+        disabled: is_true(&st(it, "disabled")),
+        running: is_true(&st(it, "running")),
         master_interface: non_empty(st(it, "master-interface")),
-        security_profile: st(it, "security-profile"),
-        has_auth: true,
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Update check (read only: nothing is installed or rebooted)
@@ -1445,13 +1313,13 @@ mod tests {
                            "disabled":"false","running":"true"});
         let cfg = json!({"name":"cfg","ssid":"Office","country":"Slovenia"});
         let radio = json!({"interface":"wifi1","bands":"5ghz-a,5ghz-n,5ghz-ac,5ghz-ax"});
-        let w = parse_wifi(&iface, &[], &[cfg], &[], &[radio]);
+        let w = parse_wifi(&iface, &[], &[cfg], &[radio]);
         assert_eq!(w.ssid, "Office");
         assert_eq!(w.country, "Slovenia");
         assert_eq!(w.band, Band::G5);
-        assert_eq!(w.frequency, "auto");
+        assert_eq!((w.standard.as_str(), w.width.as_str(), w.mode.as_str()), ("ax", "auto", "ap"));
         assert!(!w.is_virtual());
-        assert!(!w.has_auth);
+        assert_eq!(w.band_label(), "5 GHz ax");
     }
 
     #[test]
@@ -1461,7 +1329,7 @@ mod tests {
         let w = parse_wireless(&iface);
         assert!(w.is_virtual());
         assert_eq!(w.band, Band::G2);
-        assert_eq!(w.security_profile, "guest");
+        assert_eq!(w.standard, "b/g/n");
     }
 
     #[test]
